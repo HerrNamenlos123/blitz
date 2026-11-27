@@ -125,6 +125,7 @@ mod text_geometry;
 mod text_input_caret;
 mod text_offset_map;
 mod table_border_collapse_on_cell;
+mod table_align_center;
 mod text_selection_anonymous_block;
 mod text_transform;
 mod touch_action;
