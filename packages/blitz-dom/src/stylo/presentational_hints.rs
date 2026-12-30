@@ -3,24 +3,47 @@
 //! <https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints>
 
 use markup5ever::{local_name, ns};
+use selectors::matching::QuirksMode;
 use selectors::sink::Push;
 use style::Atom;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::color::AbsoluteColor;
+use style::properties::longhands::background_image;
 use style::properties::{Importance, PropertyDeclaration, PropertyDeclarationBlock};
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::Locked;
 use style::stylesheets::layer_rule::LayerOrder;
+use style::stylesheets::{CorsMode, CssRuleType};
+use style::url::UrlInitiator;
 use style::values::computed::text::TextAlign as StyloTextAlign;
 use style::values::generics::{NonNegative, length::Size};
+use style::values::specified::image::Image;
+use style::values::specified::url::SpecifiedUrl;
 use style::values::specified::{
-    BorderSideWidth, Color, ColorPropertyValue, LengthPercentage, Margin, NoCalcLength,
-    NoCalcPercentage, XLang,
+    AlignmentBaseline, BaselineShift, BaselineSource, BorderSideWidth, Color, ColorPropertyValue,
+    LengthPercentage, Margin, NoCalcLength, NoCalcPercentage, XLang,
 };
 
 use crate::node::{ElementData, Node};
 use crate::{matches_tag, nsname};
+
+/// The value `align=middle` on an image is stored as: its middle on the baseline, which no CSS
+/// keyword expresses. Stylo has a value of its own for it only in its Gecko build. `central` is
+/// behind a preference that is off outside of Gecko, so no style sheet can set it.
+pub(crate) const MIDDLE_ON_BASELINE: AlignmentBaseline = AlignmentBaseline::Central;
+
+/// The declarations of a `vertical-align` keyword: a shorthand in Stylo, so its three longhands (as
+/// `shorthands::vertical_align::parse_value` expands it).
+fn vertical_align(
+    (baseline, shift): (AlignmentBaseline, BaselineShift),
+) -> [PropertyDeclaration; 3] {
+    [
+        PropertyDeclaration::BaselineSource(BaselineSource::Auto),
+        PropertyDeclaration::AlignmentBaseline(baseline),
+        PropertyDeclaration::BaselineShift(shift),
+    ]
+}
 
 /// One declaration per listed longhand, each set to `value`.
 macro_rules! apply_to_all {
@@ -365,12 +388,42 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             }
         }
 
-        if *name == local_name!("align") {
+        // `align` on embedded content floats it or aligns it vertically.
+        // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
+        let is_aligned_box =
+            is_image_input || matches_tag!(tag, "iframe" | "embed" | "object" | "img");
+        if *name == local_name!("align") && is_aligned_box {
+            use style::values::generics::box_::BaselineShiftKeyword::{Bottom, Top};
+            use style::values::specified::Float;
+            let on_baseline = |baseline| (None, (baseline, BaselineShift::zero()));
+            let at_edge = |float, edge| {
+                (
+                    float,
+                    (AlignmentBaseline::Baseline, BaselineShift::Keyword(edge)),
+                )
+            };
+            let mapped = match value.to_ascii_lowercase().as_str() {
+                "left" => Some(at_edge(Some(Float::Left), Top)),
+                "right" => Some(at_edge(Some(Float::Right), Top)),
+                "top" => Some(at_edge(None, Top)),
+                "absbottom" => Some(at_edge(None, Bottom)),
+                "bottom" => Some(on_baseline(AlignmentBaseline::Baseline)),
+                "texttop" => Some(on_baseline(AlignmentBaseline::TextTop)),
+                "absmiddle" | "abscenter" => Some(on_baseline(AlignmentBaseline::Middle)),
+                "center" | "middle" => Some(on_baseline(MIDDLE_ON_BASELINE)),
+                _ => None,
+            };
+            if let Some((float, longhands)) = mapped {
+                hints.extend(float.map(PropertyDeclaration::Float));
+                hints.extend(vertical_align(longhands));
+            }
+        } else if *name == local_name!("align") {
             use style::values::specified::TextAlign;
-            let keyword = match value {
+            let keyword = match value.to_ascii_lowercase().as_str() {
                 "left" => Some(StyloTextAlign::MozLeft),
                 "right" => Some(StyloTextAlign::MozRight),
-                "center" => Some(StyloTextAlign::MozCenter),
+                "center" | "middle" => Some(StyloTextAlign::MozCenter),
+                "justify" => Some(StyloTextAlign::Justify),
                 _ => None,
             };
 
@@ -380,16 +433,13 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
         }
 
         // `valign` on HTML table row groups, rows and cells maps to
-        // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
-        // is a shorthand in Stylo, so push the three longhands each keyword
-        // expands to (as `shorthands::vertical_align::parse_value` does).
+        // `vertical-align`, matched ASCII case-insensitively.
         // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
         if *name == local_name!("valign")
             && elem.name.ns == ns!(html)
             && matches_tag!(tag, "thead" | "tbody" | "tfoot" | "tr" | "td" | "th")
         {
             use style::values::generics::box_::BaselineShiftKeyword;
-            use style::values::specified::{AlignmentBaseline, BaselineShift, BaselineSource};
             let longhands = if value.eq_ignore_ascii_case("top") {
                 Some((
                     AlignmentBaseline::Baseline,
@@ -408,10 +458,8 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
                 None
             };
 
-            if let Some((alignment_baseline, baseline_shift)) = longhands {
-                hints.push(PropertyDeclaration::BaselineSource(BaselineSource::Auto));
-                hints.push(PropertyDeclaration::AlignmentBaseline(alignment_baseline));
-                hints.push(PropertyDeclaration::BaselineShift(baseline_shift));
+            if let Some(longhands) = longhands {
+                hints.extend(vertical_align(longhands));
             }
         }
 
@@ -552,9 +600,9 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
         // The `border` attribute maps to the four border widths as a
         // pixel length, plus the four border styles as `solid` -- width
         // alone would compute back to zero against the default
-        // border-style of `none`. It is only these three elements:
-        // `embed`, `iframe`, `marquee` and non-image `input` all have a
-        // `border` attribute that must stay unmapped.
+        // border-style of `none`. It is only these three elements (and
+        // `table`, below): `embed`, `iframe`, `marquee` and non-image
+        // `input` all have a `border` attribute that must stay unmapped.
         if *name == local_name!("border")
             && (is_image_input || matches_tag!(tag, "img" | "object"))
             && let Some(width) = parse_pixels(value)
@@ -565,6 +613,17 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             ));
             hints.extend(apply_to_all!(BorderStyle::Solid =>
                 BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle,
+            ));
+        }
+
+        // A table's `border` attribute maps to its four border widths as a
+        // pixel length, and a value that does not parse to 1px. The border
+        // style (outset) and the cells' thin inset borders come from the
+        // table[border] rules in `default.css`.
+        if *name == local_name!("border") && matches_tag!(tag, "table") {
+            let width = parse_pixels(value).unwrap_or(1);
+            hints.extend(apply_to_all!(BorderSideWidth::from_px(width as f32) =>
+                BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth,
             ));
         }
 
@@ -638,6 +697,42 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             && let Some(color) = parse_color_attr(value)
         {
             hints.push(PropertyDeclaration::BackgroundColor(color));
+        }
+
+        // `bordercolor` on a table also makes its border and those of its cells solid, which the
+        // rules in `default.css` do.
+        if &**name == "bordercolor"
+            && elem.name.ns == ns!(html)
+            && matches_tag!(tag, "table")
+            && let Some(color) = parse_color_attr(value)
+        {
+            hints.extend(apply_to_all!(color.clone() =>
+                BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor,
+            ));
+        }
+
+        // `background` on `body` and table elements maps to `background-image`. The hints do
+        // not know the document's base URL, so only absolute URLs load.
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-page
+        // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
+        if *name == local_name!("background")
+            && elem.name.ns == ns!(html)
+            && matches_tag!(
+                tag,
+                "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+            )
+            && !value.trim().is_empty()
+        {
+            let url_data = crate::url::DocumentUrl::default().url_extra_data();
+            let url = SpecifiedUrl::new_from_untainted_string(
+                value.trim().to_owned(),
+                &super::author_parser_context(&url_data, CssRuleType::Style, QuirksMode::NoQuirks),
+                CorsMode::None,
+                UrlInitiator::Css,
+            );
+            hints.push(PropertyDeclaration::BackgroundImage(
+                background_image::SpecifiedValue(vec![Image::Url(url)].into()),
+            ));
         }
 
         if *name == local_name!("hidden") {

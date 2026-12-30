@@ -58,62 +58,6 @@ use taffy::Layout;
 /// element's own content.
 pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
 
-/// A view of the track positions reported by taffy in physical (left-to-right /
-/// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid
-/// containers is physically reversed.
-#[derive(Clone, Copy)]
-pub(crate) struct PhysicalTracks<'a> {
-    positions: &'a [taffy::Line<f32>],
-    reversed: bool,
-}
-
-impl<'a> PhysicalTracks<'a> {
-    pub(crate) fn from_tracks<S: taffy::CheapCloneStr>(
-        tracks: &'a taffy::DetailedGridTracksInfo<S>,
-    ) -> Self {
-        let positions = tracks.positions.as_slice();
-        let reversed = positions
-            .first()
-            .zip(positions.last())
-            .is_some_and(|(first, last)| first.start > last.start);
-        Self {
-            positions,
-            reversed,
-        }
-    }
-
-    fn get(self, index: usize) -> taffy::Line<f32> {
-        if self.reversed {
-            self.positions[self.positions.len() - 1 - index]
-        } else {
-            self.positions[index]
-        }
-    }
-
-    /// Iterate track positions in physical order
-    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = taffy::Line<f32>> + 'a {
-        (0..self.positions.len()).map(move |index| self.get(index))
-    }
-
-    /// The physical start position of the first track
-    pub(crate) fn origin(self) -> f32 {
-        if self.positions.is_empty() {
-            0.0
-        } else {
-            self.get(0).start
-        }
-    }
-
-    /// Total distance from the start of the first track to the end of the last track
-    pub(crate) fn span(self) -> f32 {
-        if self.positions.is_empty() {
-            0.0
-        } else {
-            self.get(self.positions.len() - 1).end - self.get(0).start
-        }
-    }
-}
-
 /// A short-lived struct which holds a bunch of parameters for rendering a scene so
 /// that we don't have to pass them down as parameters
 pub struct BlitzDomPainter<'dom, 'a> {
@@ -353,14 +297,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if self.root_element_id == Some(node.id) {
             return BlitzPoint { x: false, y: false };
         }
+        // Neither `overflow` nor paint containment applies to internal table boxes other than
+        // cells (rows, row groups, columns and column groups), so they never clip their content
+        let display = styles.clone_display();
+        if display.outside() == DisplayOutside::InternalTable
+            && display.inside() != DisplayInside::TableCell
+        {
+            return BlitzPoint { x: false, y: false };
+        }
         let box_style = styles.get_box();
-        let contain_paint = box_style.slow_clone_contain().contains(Contain::PAINT) && {
-            let display = styles.clone_display();
-            let is_internal_table_box_other_than_cell = display.outside()
-                == DisplayOutside::InternalTable
-                && display.inside() != DisplayInside::TableCell;
-            !display.is_inline_flow() && !is_internal_table_box_other_than_cell
-        };
+        let contain_paint =
+            box_style.slow_clone_contain().contains(Contain::PAINT) && !display.is_inline_flow();
         let element = node.element_data();
         let clips_both_axes = element.and_then(|e| e.raster_image_data()).is_some()
             || element.and_then(|e| e.sub_doc_data()).is_some()
@@ -642,7 +589,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
         );
 
-        let paints_own_box = !node.is_inline_with_only_block_children();
+        // Internal table boxes other than cells (rows, row groups) have their backgrounds
+        // painted under their cells by the table, and no borders of their own.
+        let display = styles.clone_display();
+        let is_internal_table_box_other_than_cell = display.outside()
+            == DisplayOutside::InternalTable
+            && display.inside() != DisplayInside::TableCell;
+        let paints_own_box = !node.is_split_inline() && !is_internal_table_box_other_than_cell;
 
         cx.draw_outline(scene);
         if paints_own_box {
@@ -814,12 +767,25 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let scale = self.scale;
 
+        let element = node.element_data().unwrap();
+
+        // A table's layout box holds its captions as well as the table box; the table's border,
+        // padding and background belong to the table box, below the top captions and above the
+        // bottom ones
+        let box_insets = match element.special_data {
+            blitz_dom::node::SpecialElementData::TableRoot(_) => {
+                blitz_dom::table_box_insets(self.dom, node.id)
+            }
+            _ => taffy::Line {
+                start: 0.0,
+                end: 0.0,
+            },
+        };
+
         // todo: maybe cache this so we don't need to constantly be figuring it out
         // It is quite a bit of math to calculate during render/traverse
         // Also! we can cache the bezpaths themselves, saving us a bunch of work
-        let frame = create_css_rect(&style, &layout, scale);
-
-        let element = node.element_data().unwrap();
+        let frame = create_css_rect(&style, &layout, box_insets, scale);
 
         ElementCx {
             context: self,
@@ -892,6 +858,25 @@ struct ElementCx<'dom, 'a> {
     devtools: &'dom DevtoolSettings,
     #[cfg_attr(not(feature = "custom-widget"), expect(unused))]
     custom_widget_scene: Option<&'a Scene>,
+}
+
+/// A list marker that is drawn as a shape instead of a glyph.
+#[derive(Clone, Copy)]
+enum Bullet {
+    Disc,
+    Circle,
+    Square,
+}
+
+impl Bullet {
+    fn of(marker: &Marker) -> Option<Self> {
+        match marker {
+            Marker::Char('•') => Some(Self::Disc),
+            Marker::Char('◦') => Some(Self::Circle),
+            Marker::Char('▪') => Some(Self::Square),
+            _ => None,
+        }
+    }
 }
 
 /// Converts parley BoundingBox into peniko Rect
@@ -1046,15 +1031,9 @@ impl ElementCx<'_, '_> {
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+            // Render the boxes of inline elements (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
-            crate::text::draw_inline_backgrounds(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                transform,
-                self.node.id,
-            );
+            self.draw_inline_spans(scene, pos);
 
             // Render text selection highlight (if any) using cached selection ranges
             if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
@@ -1082,6 +1061,51 @@ impl ElementCx<'_, '_> {
                 self.node.id,
                 &mut draw_text_context,
             );
+        }
+    }
+
+    /// Draws the backgrounds and borders of the non-atomic inline elements in this inline root,
+    /// whose lines start at `pos`.
+    fn draw_inline_spans(&self, scene: &mut impl PaintScene, pos: Point) {
+        for fragment in self.node.inline_span_fragments() {
+            let Some(node) = self.context.dom.get_node(fragment.node_id) else {
+                continue;
+            };
+            let is_painted = node.primary_styles().is_some_and(|style| {
+                let background = style.get_background();
+                let border = fragment.border;
+                style.clone_visibility() == StyloVisibility::Visible
+                    && (border.left + border.right + border.top + border.bottom > 0.0
+                        || (background.background_image.0.iter()).any(|image| {
+                            !matches!(image, style::values::generics::image::GenericImage::None)
+                        })
+                        || !(background.background_color)
+                            .resolve_to_absolute(&style.clone_color())
+                            .is_transparent())
+            });
+            if !is_painted {
+                continue;
+            }
+
+            // Box edges are on whole pixels
+            let snap = |v: f64| (v * self.scale).round() / self.scale;
+            let area = fragment.border_box.map(|v| v as f64);
+            let (left, right) = (snap(pos.x + area.left), snap(pos.x + area.right));
+            let (top, bottom) = (snap(pos.y + area.top), snap(pos.y + area.bottom));
+            let layout = Layout {
+                size: taffy::Size {
+                    width: (right - left) as f32,
+                    height: (bottom - top) as f32,
+                },
+                border: fragment.border,
+                padding: fragment.padding,
+                ..Layout::new()
+            };
+            let transform =
+                self.transform * Affine::translate((left * self.scale, top * self.scale));
+            let cx = self.context.element_cx(node, layout, transform, None);
+            cx.draw_background(scene);
+            cx.draw_border(scene);
         }
     }
 
@@ -1167,7 +1191,9 @@ impl ElementCx<'_, '_> {
             content_box_subpixel_offset,
         }) = self.list_item
         {
+            let bullet = Bullet::of(marker);
             let x_padding = match marker {
+                Marker::Char(_) if bullet.is_some() => 7.0,
                 Marker::Char(_) => 8.0,
                 Marker::String(_) => 0.0,
             };
@@ -1175,8 +1201,16 @@ impl ElementCx<'_, '_> {
             // (`pos` is the origin of its content box)
             let item_layout = self.node.final_layout();
             let left_inset = item_layout.padding.left + item_layout.border.left;
+            let marker_line = layout.lines().next().unwrap();
+            // Bullets are sized by the font's ascent in whole pixels, like in Chrome
+            let ascent = marker_line.span_box(0).1.ascent.round();
+            let marker_width = if bullet.is_some() {
+                (ascent * 2.0 / 3.0).floor()
+            } else {
+                layout.full_width()
+            };
             let x_offset = match self.style.clone_direction() {
-                Direction::Ltr => -(left_inset + x_padding + layout.full_width() / layout.scale()),
+                Direction::Ltr => -(left_inset + x_padding + marker_width / layout.scale()),
                 Direction::Rtl => item_layout.size.width - left_inset + x_padding,
             };
 
@@ -1187,8 +1221,7 @@ impl ElementCx<'_, '_> {
                 .as_ref()
                 .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
             {
-                (first_text_line.metrics().baseline
-                    - layout.lines().next().unwrap().metrics().baseline)
+                (first_text_line.metrics().baseline - marker_line.metrics().baseline)
                     / layout.scale()
                     + text_layout.block_offset
             } else {
@@ -1202,6 +1235,18 @@ impl ElementCx<'_, '_> {
 
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+
+            if let Some(bullet) = bullet {
+                let size = ((marker_width + 1.0) / 2.0).floor();
+                let left = match self.style.clone_direction() {
+                    Direction::Ltr => 0.0,
+                    Direction::Rtl => marker_width - size,
+                };
+                let below_ascent = (3.0 * (ascent - marker_width) / 2.0).floor();
+                let top = marker_line.metrics().baseline - ascent + below_ascent;
+                self.draw_bullet(scene, transform, bullet, left, top, size);
+                return;
+            }
 
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
@@ -1217,6 +1262,45 @@ impl ElementCx<'_, '_> {
                 self.node.id,
                 &mut draw_text_context,
             );
+        }
+    }
+
+    /// Draws a bullet of the given size with its top left corner snapped to a pixel.
+    fn draw_bullet(
+        &self,
+        scene: &mut impl PaintScene,
+        transform: Affine,
+        bullet: Bullet,
+        left: f32,
+        top: f32,
+        size: f32,
+    ) {
+        let [a, b, c, d, e, f] = transform.as_coeffs();
+        let (mut x, mut y) = (left as f64, top as f64);
+        if b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0 {
+            x = ((a * x + e).round() - e) / a;
+            y = ((d * y + f).round() - f) / d;
+        }
+        let rect = Rect::new(x, y, x + size as f64, y + size as f64);
+        let color = self.style.clone_color().as_srgb_color();
+        let aa = AntiAliasing::Enabled;
+        match bullet {
+            Bullet::Disc => {
+                let ellipse = kurbo::Ellipse::from_rect(rect);
+                scene.fill(Fill::NonZero, transform, color, None, &ellipse, aa);
+            }
+            Bullet::Circle => {
+                let ellipse = kurbo::Ellipse::from_rect(rect);
+                scene.stroke(
+                    &Stroke::new(self.scale),
+                    transform,
+                    color,
+                    None,
+                    &ellipse,
+                    aa,
+                );
+            }
+            Bullet::Square => scene.fill(Fill::NonZero, transform, color, None, &rect, aa),
         }
     }
 
@@ -1323,8 +1407,8 @@ impl ElementCx<'_, '_> {
         // Apply object-fit algorithm
         let container_size = taffy::Size { width, height };
         let object_size = taffy::Size {
-            width: svg_size.width(),
-            height: svg_size.height(),
+            width: svg_size.width() * self.object_scale(),
+            height: svg_size.height() * self.object_scale(),
         };
         let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
@@ -1410,6 +1494,11 @@ impl ElementCx<'_, '_> {
         );
     }
 
+    /// Device pixels per pixel of the element's image at its natural size
+    fn object_scale(&self) -> f32 {
+        self.scale as f32 / self.context.dom.image_density(self.node.id)
+    }
+
     fn draw_image(&self, scene: &mut impl PaintScene) {
         if let Some(image) = self.element.raster_image_data() {
             let content_box = self.frame.content_box();
@@ -1429,9 +1518,10 @@ impl ElementCx<'_, '_> {
                 width: content_box.width() as f32,
                 height: content_box.height() as f32,
             };
+            let object_scale = self.object_scale();
             let object_size = taffy::Size {
-                width: image.width as f32,
-                height: image.height as f32,
+                width: image.width as f32 * object_scale,
+                height: image.height as f32 * object_scale,
             };
             let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
@@ -1445,8 +1535,8 @@ impl ElementCx<'_, '_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            let x_scale = paint_size.width as f64 / image.width as f64;
+            let y_scale = paint_size.height as f64 / image.height as f64;
             let transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })
@@ -1510,12 +1600,17 @@ impl ElementCx<'_, '_> {
                 .display_style()
                 .map_or(DisplayInside::Flow, |display| display.inside());
             let stroke_color = match display_inside {
-                DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::TableCell => {
-                    Color::new([1.0, 0.0, 0.0, 1.0])
-                }
+                DisplayInside::Flow | DisplayInside::FlowRoot => Color::new([1.0, 0.0, 0.0, 1.0]),
+                DisplayInside::Table
+                | DisplayInside::TableRowGroup
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableFooterGroup
+                | DisplayInside::TableRow
+                | DisplayInside::TableCell
+                | DisplayInside::TableColumn
+                | DisplayInside::TableColumnGroup => Color::new([1.0, 0.0, 1.0, 1.0]),
                 DisplayInside::Grid
                 | DisplayInside::GridLanes
-                | DisplayInside::Table
                 | DisplayInside::None
                 | DisplayInside::Contents => Color::new([0.0, 0.0, 1.0, 1.0]),
                 // Unmapped display types fall back to flex layout.
@@ -1550,18 +1645,27 @@ fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
 }
 
 /// Convert Stylo and Taffy types into Kurbo types
-fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
+/// The CSS boxes of an element, from its layout. `box_insets` moves the border box's top and
+/// bottom edges in from the layout box's (a table's captions lie outside its table box).
+fn create_css_rect(
+    style: &ComputedValues,
+    layout: &Layout,
+    box_insets: taffy::Line<f32>,
+    scale: f64,
+) -> CssBox {
     // Resolve and rescale
     // We have to scale since document pixels are not same same as rendered pixels
     let width: f64 = layout.size.width as f64;
     let height: f64 = layout.size.height as f64;
-    let border_box = Rect::new(0.0, 0.0, width * scale, height * scale);
+    let top = box_insets.start as f64;
+    let bottom = (height - box_insets.end as f64).max(top);
+    let border_box = Rect::new(0.0, top * scale, width * scale, bottom * scale);
     let border = insets_from_taffy_rect(layout.border.map(|p| p as f64 * scale));
     let padding = insets_from_taffy_rect(layout.padding.map(|p| p as f64 * scale));
 
     // Resolve the radii to a length. need to downscale since the radii are in document pixels
     let resolve_w = CSSPixelLength::new(width as _);
-    let resolve_h = CSSPixelLength::new(height as _);
+    let resolve_h = CSSPixelLength::new((bottom - top) as _);
     let resolve_radii = |radius: &BorderCornerRadius| -> Vec2 {
         Vec2 {
             x: scale * radius.0.width.0.resolve(resolve_w).px() as f64,

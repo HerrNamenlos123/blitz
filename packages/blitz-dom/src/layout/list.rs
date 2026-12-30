@@ -86,7 +86,12 @@ fn node_list_item_child(
             // "1. " away and an outside marker ends flush against the item text.
             parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
 
-            if let Some(font_family) = font_for_bullet_style(list_style_type) {
+            // Discs, circles and squares are painted as shapes, sized and placed by the metrics of
+            // the element's own font.
+            let is_shape = matches!(marker, Marker::Char('•' | '◦' | '▪'));
+            if let Some(font_family) = font_for_bullet_style(list_style_type)
+                && !is_shape
+            {
                 parley_style.font_family = font_family;
             }
 

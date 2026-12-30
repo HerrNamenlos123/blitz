@@ -2,6 +2,7 @@ use blitz_traits::node_id::NodeId;
 use parley::ContentWidths;
 
 use super::TextBrush;
+use crate::layout::inline::BoxedSpan;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InlineLayoutBoxKind {
@@ -23,6 +24,10 @@ pub struct TextLayout {
     pub content_widths: Option<ContentWidths>,
     pub layout: parley::layout::Layout<TextBrush>,
     pub(crate) boxes: Vec<InlineLayoutBox>,
+    /// The inline elements in the text that have a margin, border or padding.
+    pub(crate) boxed_spans: Vec<BoxedSpan>,
+    /// The width that percentages in the spacing of `layout` were last resolved against.
+    pub(crate) spacing_width: f32,
     /// Block-axis offset (in CSS px) of the line boxes from the top of the container's content
     /// box, as applied by `align-content`.
     pub block_offset: f32,

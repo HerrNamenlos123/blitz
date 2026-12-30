@@ -45,6 +45,13 @@ impl UserAgentStylesheet {
         SHEET.clone()
     }
 
+    /// The rules a quirks-mode document has on top of the default sheet, parsed once.
+    pub(crate) fn quirks_sheet() -> Self {
+        static SHEET: LazyLock<UserAgentStylesheet> =
+            LazyLock::new(|| UserAgentStylesheet::parse(include_str!("../../assets/quirks.css")));
+        SHEET.clone()
+    }
+
     pub fn sheet(&self) -> &DocumentStyleSheet {
         &self.0
     }

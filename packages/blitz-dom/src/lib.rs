@@ -53,9 +53,12 @@ mod layout;
 mod media;
 mod mutator;
 mod query_selector;
+/// The rendering mode a document is in.
+pub mod quirks;
 mod resolve;
 /// Computation of resolved CSS property values (`getComputedStyle()`)
 mod resolved_style;
+mod responsive_images;
 /// Scrolling of nodes and the viewport, and scroll animations.
 mod scrolling;
 mod selection;
@@ -72,6 +75,7 @@ mod tree;
 mod url;
 
 pub use cssom::{CssRuleInfo, CssomError};
+pub use quirks::QuirksMode;
 pub use resolved_style::{
     css_property_is_supported, parse_transform_matrix, resolved_style_property_names,
 };
@@ -85,8 +89,13 @@ pub mod util;
 mod accessibility;
 
 pub use crate::layout::LayoutPassState;
+pub use crate::layout::inline::InlineSpanFragment;
 pub use crate::layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_child_position};
 pub use crate::layout::replaced::IntrinsicSizes;
+pub use crate::layout::table::{
+    CollapsedBorder, CollapsedBorders, TableCell, TableContext, TableLayoutInfo, TableRow,
+    collapsed_border_lines, table_box_insets, table_layout_info,
+};
 #[cfg(feature = "custom-widget")]
 pub use crate::node::Widget;
 pub use parley_web::{full_size_kana, full_width};

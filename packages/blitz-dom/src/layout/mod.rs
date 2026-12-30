@@ -10,7 +10,6 @@ use blitz_traits::node_id::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
 use std::cell::Ref;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use style::Atom;
 use style::values::computed::length_percentage::CalcLengthPercentage;
 use style::values::computed::{CSSPixelLength, ColumnSpan};
@@ -21,11 +20,11 @@ use style::values::generics::length::{
 use stylo_taffy::CopyStyleGetters;
 use stylo_taffy::TaffyStyloStyle;
 use taffy::{
-    AxisStaticEdge, AxisStaticPosition, BlockContext, CalcHandle, CoreStyle as _,
-    DetailedLayoutInfo, FlexDirection, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _,
-    NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_lanes_layout,
-    compute_grid_layout, compute_leaf_layout, compute_oof_layout, prelude::*,
+    BlockContext, CalcHandle, CoreStyle as _, DetailedLayoutInfo, FlexDirection,
+    LayoutContainingBlock, LayoutPartialTree, MaybeMath as _, NodeId, ResolveOrZero, RoundTree,
+    RunMode, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
+    compute_flexbox_layout, compute_grid_lanes_layout, compute_grid_layout, compute_leaf_layout,
+    compute_oof_layout, compute_table_layout, prelude::*,
 };
 
 pub(crate) mod construct;
@@ -34,6 +33,7 @@ pub(crate) mod inline;
 pub(crate) mod list;
 pub(crate) mod multicol;
 pub(crate) mod paint_tree;
+pub(crate) mod quirks;
 pub(crate) mod replaced;
 pub(crate) mod round;
 pub(crate) mod table;
@@ -44,7 +44,6 @@ use self::multicol::{LayoutMulticolContainer, MulticolContainerStyle, compute_mu
 use self::replaced::{
     IntrinsicSizes, ReplacedContext, compute_replaced_layout, is_replaced_element,
 };
-use self::table::TableTreeWrapper;
 
 /// The default object size for replaced elements
 /// (https://drafts.csswg.org/css-images/#default-object-size).
@@ -112,6 +111,9 @@ pub struct LayoutPassState<'doc> {
     /// size, against which its percentage padding resolves (see `layout::writing_mode`).
     #[cfg(feature = "writing-mode")]
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
+    /// The minimum heights the quirks-mode rules give the root and the body (see
+    /// `layout::quirks`).
+    pub(crate) quirks_floors: quirks::Floors,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -136,6 +138,7 @@ impl<'doc> LayoutPassState<'doc> {
     pub fn new(doc: &'doc mut BaseDocument) -> Self {
         #[cfg(feature = "writing-mode")]
         let root_id = doc.try_root_element().map(|root| root.id);
+        let quirks_floors = quirks::floors_for(doc);
         Self {
             #[cfg(feature = "writing-mode")]
             root_wm: root_id.map_or(stylo_taffy::WritingMode::empty(), |id| {
@@ -150,6 +153,7 @@ impl<'doc> LayoutPassState<'doc> {
             current_align_axis_is_inline: false,
             #[cfg(feature = "writing-mode")]
             orthogonal_percent_basis: None,
+            quirks_floors,
         }
     }
 }
@@ -215,6 +219,26 @@ impl LayoutPassState<'_> {
         &mut self.nodes[dom_node_id(node_id)]
     }
 
+    /// Gives the root and the body the minimum height, and other boxes the percentage height,
+    /// that the quirks-mode rules ask for.
+    fn apply_quirks_floor(
+        &self,
+        dom_id: crate::NodeId,
+        style: &mut TaffyStyloStyle<ComputedStyleRef<'_>>,
+    ) {
+        let min_height = self
+            .quirks_floors
+            .root
+            .filter(|(id, _)| *id == dom_id)
+            .or_else(|| self.quirks_floors.body.filter(|(id, _)| *id == dom_id))
+            .map(|(_, min_height)| min_height);
+        if let Some(min_height) = min_height {
+            style.set_quirks_min_height(min_height);
+        } else if let Some(height) = self.quirks_percent_height(dom_id, &style.style) {
+            style.set_quirks_height(height);
+        }
+    }
+
     /// Run the node's layout algorithm, then lay out the out-of-flow (absolute/fixed)
     /// boxes for which it is the containing block. Must be called inside the layout
     /// cache wrapper so that cache hits do not re-run the out-of-flow pass.
@@ -259,11 +283,14 @@ impl LayoutPassState<'_> {
         {
             let mut style = node.layout_style_in(self.layout_wm);
             style.align_axis_is_inline = self.current_align_axis_is_inline;
+            style.quirky_margins = self.quirky_margins(node);
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            node.layout_style()
+            let mut style = node.layout_style();
+            style.quirky_margins = self.quirky_margins(node);
+            style
         }
     }
 
@@ -274,6 +301,7 @@ impl LayoutPassState<'_> {
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
+        let image_density = self.image_density(dom_node_id(node_id));
         let node = &mut self.nodes[dom_node_id(node_id)];
 
         let font_styles = node.primary_styles().map(|style| {
@@ -382,8 +410,8 @@ impl LayoutPassState<'_> {
                         Some("hidden") => {
                             return taffy::LayoutOutput::HIDDEN;
                         }
-                        Some("checkbox") => {
-                            return compute_leaf_layout(
+                        Some("checkbox" | "radio") => {
+                            let mut output = compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
                                 resolve_calc_value,
@@ -404,6 +432,13 @@ impl LayoutPassState<'_> {
                                     }
                                 },
                             );
+                            // The bottom of the border box is on the baseline, as in Chrome
+                            let bottom = Some(output.size.height);
+                            output.baselines = taffy::Baselines {
+                                first: bottom,
+                                last: bottom,
+                            };
+                            return output;
                         }
                         None
                         | Some(
@@ -447,7 +482,8 @@ impl LayoutPassState<'_> {
                     let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
                         SpecialElementData::Image(image_data) => match &**image_data {
                             ImageData::Raster(image) => {
-                                let (width, height) = (image.width as f32, image.height as f32);
+                                let width = image.width as f32 / image_density;
+                                let height = image.height as f32 / image_density;
                                 (
                                     IntrinsicSizes {
                                         width: Some(width),
@@ -474,8 +510,8 @@ impl LayoutPassState<'_> {
                                 }
                                 (
                                     IntrinsicSizes {
-                                        width,
-                                        height,
+                                        width: width.map(|width| width / image_density),
+                                        height: height.map(|height| height / image_density),
                                         ratio: Some(svg.aspect_ratio()),
                                     },
                                     DEFAULT_OBJECT_SIZE,
@@ -555,85 +591,6 @@ impl LayoutPassState<'_> {
                     );
                 }
 
-                if node.flags.is_table_root() {
-                    // The space available to an absolutely positioned table never exceeds
-                    // the size of its containing block (less the table's margins), even
-                    // when negative insets would otherwise add to it
-                    // (https://drafts.csswg.org/css-tables-3/#abspos).
-                    let mut inputs = inputs;
-                    if self.nodes[dom_node_id(node_id)].is_out_of_flow() {
-                        let margin = self.nodes[dom_node_id(node_id)]
-                            .layout_style()
-                            .margin()
-                            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
-                        let max_available_space = inputs
-                            .parent_size
-                            .maybe_sub(margin.sum_axes())
-                            .maybe_max(taffy::Size::ZERO);
-                        inputs.available_space =
-                            inputs.available_space.maybe_min(max_available_space);
-                    }
-
-                    let SpecialElementData::TableRoot(context) = &self.nodes[dom_node_id(node_id)]
-                        .data
-                        .downcast_element()
-                        .unwrap()
-                        .special_data
-                    else {
-                        panic!("Node marked as table root but doesn't have TableContext");
-                    };
-                    let context = Arc::clone(context);
-
-                    let mut table_wrapper = TableTreeWrapper {
-                        doc: self,
-                        ctx: context,
-                    };
-                    let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
-
-                    // Absolutely positioned children take no part in the table grid. Their
-                    // static position is the top-left of the table's content box.
-                    let context = table_wrapper.ctx;
-                    if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty()
-                    {
-                        let style = &context.style;
-                        let parent_width = inputs.parent_size.width;
-                        let padding = style
-                            .padding
-                            .resolve_or_zero(parent_width, resolve_calc_value);
-                        let border = style
-                            .border
-                            .resolve_or_zero(parent_width, resolve_calc_value);
-                        let static_position = taffy::Point {
-                            x: padding.left + border.left,
-                            y: padding.top + border.top,
-                        }
-                        .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
-                        let in_flow_count = context.cells.len();
-                        for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
-                            output.oof_candidates.push(OofCandidate {
-                                node: taffy_node_id(*child_id),
-                                order: (in_flow_count + idx) as u32,
-                                position: *position,
-                                static_position,
-                            });
-                        }
-                    }
-
-                    // HACK: Cap scrollable overflow at node size to prevent scrolling
-                    let overflow = output.scrollable_overflow_rect;
-                    output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
-                        taffy::Rect {
-                            left: 0.0,
-                            top: 0.0,
-                            right: overflow.right().min(output.size.width),
-                            bottom: overflow.bottom().min(output.size.height),
-                        },
-                        output.scrollable_overflow_rect.is_reversed(),
-                    );
-
-                    return output;
-                }
-
                 if node.flags.is_inline_root() {
                     return self.compute_inline_layout(dom_node_id(node_id), inputs, block_ctx);
                 }
@@ -648,6 +605,48 @@ impl LayoutPassState<'_> {
                             let block_ctx = block_ctx.filter(|_| display == Display::Block);
                             compute_block_layout(self, node_id, inputs, block_ctx)
                         }
+                    }
+                    // Cells and captions, and rows, row groups, columns and column groups
+                    // outside of a table, are block containers
+                    Display::TableCell
+                    | Display::TableCaption
+                    | Display::TableRow
+                    | Display::TableRowGroup
+                    | Display::TableColumnGroup
+                    | Display::TableColumn => compute_block_layout(self, node_id, inputs, None),
+                    Display::Table => {
+                        // The space available to an absolutely positioned table never exceeds
+                        // the size of its containing block (less the table's margins), even
+                        // when negative insets would otherwise add to it
+                        // (https://drafts.csswg.org/css-tables-3/#abspos).
+                        let mut inputs = inputs;
+                        if self.nodes[dom_node_id(node_id)].is_out_of_flow() {
+                            let margin = self.nodes[dom_node_id(node_id)]
+                                .layout_style()
+                                .margin()
+                                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                            let max_available_space = inputs
+                                .parent_size
+                                .maybe_sub(margin.sum_axes())
+                                .maybe_max(taffy::Size::ZERO);
+                            inputs.available_space =
+                                inputs.available_space.maybe_min(max_available_space);
+                        }
+
+                        let mut output = compute_table_layout(self, node_id, inputs);
+
+                        // HACK: Cap scrollable overflow at node size to prevent scrolling
+                        let overflow = output.scrollable_overflow_rect;
+                        output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+                            taffy::Rect {
+                                left: 0.0,
+                                top: 0.0,
+                                right: overflow.right().min(output.size.width),
+                                bottom: overflow.bottom().min(output.size.height),
+                            },
+                            output.scrollable_overflow_rect.is_reversed(),
+                        );
+                        output
                     }
                     Display::Flex => {
                         #[cfg(feature = "writing-mode")]
@@ -718,11 +717,15 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             let dom_id = dom_node_id(node_id);
             let mut style = self.nodes[dom_id].layout_style_in(self.layout_wm_of(dom_id));
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
+            self.apply_quirks_floor(dom_id, &mut style);
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            self.node_from_id(node_id).layout_style()
+            let dom_id = dom_node_id(node_id);
+            let mut style = self.node_from_id(node_id).layout_style();
+            self.apply_quirks_floor(dom_id, &mut style);
+            style
         }
     }
 
@@ -824,7 +827,9 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         Self: 'a;
 
     fn get_block_container_style(&self, node_id: NodeId) -> Self::BlockContainerStyle<'_> {
-        self.get_core_container_style(node_id)
+        let mut style = self.get_core_container_style(node_id);
+        style.ignores_quirky_margins = self.ignores_quirky_margins(dom_node_id(node_id));
+        style
     }
 
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {
@@ -902,6 +907,26 @@ impl LayoutPassState<'_> {
                     .primary_styles()
                     .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
             })
+    }
+}
+
+impl taffy::LayoutTableContainer for LayoutPassState<'_> {
+    type TableContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type TableItemStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_table_container_style(&self, node_id: NodeId) -> Self::TableContainerStyle<'_> {
+        self.get_core_container_style(node_id)
+    }
+
+    fn get_table_child_style(&self, child_node_id: NodeId) -> Self::TableItemStyle<'_> {
+        self.child_layout_style(self.node_from_id(child_node_id))
     }
 }
 
@@ -1055,6 +1080,13 @@ impl PrintTree for TaffyDebugTree<'_> {
                     },
                     Display::Grid => "GRID",
                     Display::GridLanes => "GRID LANES",
+                    Display::Table => "TABLE",
+                    Display::TableRowGroup => "TABLE ROW GROUP",
+                    Display::TableRow => "TABLE ROW",
+                    Display::TableCell => "TABLE CELL",
+                    Display::TableColumnGroup => "TABLE COLUMN GROUP",
+                    Display::TableColumn => "TABLE COLUMN",
+                    Display::TableCaption => "TABLE CAPTION",
                     Display::Block => "BLOCK",
                     Display::FlowRoot => "FLOW ROOT",
                     Display::None => "NONE",

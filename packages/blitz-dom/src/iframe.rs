@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider, NavigationTarget};
 use blitz_traits::net::{AbortController, AbortSignal, Url};
 use blitz_traits::node_id::NodeId;
-use blitz_traits::shell::ShellProvider;
+use blitz_traits::shell::{ShellProvider, Viewport};
 
 use crate::document::DocumentEvent;
 use crate::net::{DocumentSrcHandler, ResourceHandler, stamped_request};
@@ -67,7 +67,11 @@ impl BaseDocument {
         abort_signal: AbortSignal,
     ) -> DocumentConfig {
         DocumentConfig {
-            viewport: None,
+            // The size follows from the layout of the iframe
+            viewport: Some(Viewport {
+                window_size: (0, 0),
+                ..self.viewport.clone()
+            }),
             base_url,
             ua_stylesheets: vec![UserAgentStylesheet::default_sheet()],
             net_provider: Some(self.net_provider.clone()),
@@ -86,6 +90,10 @@ impl BaseDocument {
             abort_signal: Some(abort_signal),
             subdocument_depth: self.subdocument_depth + 1,
             time_origin: self.frame_time,
+            // The frame's own document is parsed from its content, and the doctype of that
+            // content decides the mode it is in; until the parser has run, the frame's
+            // document is in no-quirks mode.
+            quirks_mode: None,
             // A sub-document is a separate devtools target with its own provider
             #[cfg(feature = "devtools")]
             devtools_provider: None,

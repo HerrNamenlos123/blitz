@@ -69,18 +69,28 @@ input[type="hidden" i] {
     display: none !important;
 }
 
-input[type="checkbox"] {
-    width: 14px;
-    height: 14px;
+input[type="image" i] {
+    border: none;
+    padding: 0;
+    background: none;
+}
+
+input[type="checkbox" i],
+input[type="radio" i] {
+    box-sizing: border-box;
+    width: 13px;
+    height: 13px;
+    padding: 0;
+    border: none;
+    background: none;
+}
+
+input[type="checkbox" i] {
     margin: 3px 3px 3px 4px;
 }
 
-input[type="radio"] {
-    width: 14px;
-    height: 14px;
-    border-radius: 14px;
-    border: none;
-    margin: 3px 3px 3px 4px;
+input[type="radio" i] {
+    margin: 3px 3px 0 5px;
 }
 
 input,
@@ -399,6 +409,19 @@ plaintext {
 
 /* tables */
 
+/* Anonymous table boxes generated during box-tree construction */
+*|*::-servo-anonymous-table {
+    display: table;
+}
+
+*|*::-servo-anonymous-table-row {
+    display: table-row;
+}
+
+*|*::-servo-anonymous-table-cell {
+    display: table-cell;
+}
+
 table {
     display: table;
     border-spacing: 2px;
@@ -415,6 +438,11 @@ table[align="left"] {
 table[align="right"] {
     float: right;
     text-align: start;
+}
+
+table[align="center" i] {
+    margin-inline-start: auto;
+    margin-inline-end: auto;
 }
 
 td[nowrap],
@@ -439,10 +467,12 @@ table[rules] {
       A border with a given value should, of course, pass that value
       as the border-width in pixels -> attr mapping */
 
-/* :-moz-table-border-nonzero is like [border]:not([border="0"]) except it
-     also checks for other zero-like values according to HTML attribute
-     parsing rules */
-table:-moz-table-border-nonzero {
+/* Gecko's :-moz-table-border-nonzero, which Servo's selector parser does not
+     know, is like [border]:not([border="0"]) except it also checks for other
+     zero-like values according to HTML attribute parsing rules. The :where()
+     keeps the specificity of the Gecko rule, which 'frame' and 'rules' below
+     must beat. */
+table[border]:where(:not([border="0"])) {
     border-width: thin;
     border-style: outset;
 }
@@ -451,7 +481,7 @@ table[frame] {
     border: thin hidden;
 }
 
-/* specificity must beat table:-moz-table-border-nonzero rule above */
+/* specificity must beat the table[border] rule above */
 table[frame="void"] {
     border-style: hidden;
 }
@@ -490,14 +520,29 @@ table[frame="border"] {
 
 /* 'border' cell borders first */
 
-table:-moz-table-border-nonzero>*>tr>td,
-table:-moz-table-border-nonzero>*>tr>th,
-table:-moz-table-border-nonzero>*>td,
-table:-moz-table-border-nonzero>*>th,
-table:-moz-table-border-nonzero>td,
-table:-moz-table-border-nonzero>th {
+table[border]:where(:not([border="0"]))>*>tr>td,
+table[border]:where(:not([border="0"]))>*>tr>th,
+table[border]:where(:not([border="0"]))>*>td,
+table[border]:where(:not([border="0"]))>*>th,
+table[border]:where(:not([border="0"]))>td,
+table[border]:where(:not([border="0"]))>th {
     border-width: thin;
     border-style: inset;
+}
+
+/* 'bordercolor' makes the borders of a table and its cells solid and gives them its color */
+table[border][bordercolor]:where(:not([border="0"])) {
+    border-style: solid;
+}
+
+table[border][bordercolor]:where(:not([border="0"]))>*>tr>td,
+table[border][bordercolor]:where(:not([border="0"]))>*>tr>th,
+table[border][bordercolor]:where(:not([border="0"]))>*>td,
+table[border][bordercolor]:where(:not([border="0"]))>*>th,
+table[border][bordercolor]:where(:not([border="0"]))>td,
+table[border][bordercolor]:where(:not([border="0"]))>th {
+    border-style: solid;
+    border-color: inherit;
 }
 
 /* collapse only if rules are really specified */

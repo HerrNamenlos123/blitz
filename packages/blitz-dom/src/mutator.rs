@@ -49,6 +49,18 @@ pub enum AppendTextErr {
     NotTextNode,
 }
 
+/// Whether a `<source>` with this attribute can choose another image for its `<picture>`
+fn is_picture_source_attr(tag: &LocalName, attr: &LocalName) -> bool {
+    *tag == local_name!("source")
+        && [
+            local_name!("srcset"),
+            local_name!("sizes"),
+            local_name!("media"),
+            local_name!("type"),
+        ]
+        .contains(attr)
+}
+
 /// Operations that happen almost immediately, but are deferred within a
 /// function for borrow-checker reasons.
 enum SpecialOp {
@@ -456,6 +468,8 @@ impl DocumentMutator<'_> {
         if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("img", "srcset")
+            || (tag, attr) == tag_and_attr!("img", "sizes")
             || (cfg!(feature = "svg")
                 && matches!(
                     element.name.expanded(),
@@ -464,6 +478,8 @@ impl DocumentMutator<'_> {
                 && *attr == local_name!("href"))
         {
             self.load_image(node_id);
+        } else if is_picture_source_attr(tag, attr) {
+            self.load_images_of_source(node_id);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
         } else if (tag, attr) == tag_and_attr!("link", "href")
@@ -598,9 +614,15 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
-        } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
-            self.doc.remove_pending_image_waiter(node_id);
-            self.doc.nodes[node_id].clear_image_data();
+        } else if ((tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("img", "srcset")
+            || (tag, attr) == tag_and_attr!("img", "sizes"))
+            && node_is_in_document
+        {
+            // The remaining attributes can still name an image
+            self.load_image(node_id);
+        } else if is_picture_source_attr(tag, attr) && node_is_in_document {
+            self.load_images_of_source(node_id);
         }
         if selection_changed {
             self.doc
@@ -762,6 +784,7 @@ impl DocumentMutator<'_> {
                     | local_name!("height")
                     | local_name!("colspan")
                     | local_name!("rowspan")
+                    | local_name!("span")
                     | local_name!("rows")
                     | local_name!("cols")
                     | local_name!("start")
@@ -1177,6 +1200,11 @@ impl DocumentMutator<'_> {
 }
 
 impl<'doc> DocumentMutator<'doc> {
+    /// Sets the rendering mode the parser found in the document's doctype.
+    pub fn set_parsed_quirks_mode(&mut self, quirks_mode: crate::QuirksMode) {
+        self.doc.set_parsed_quirks_mode(quirks_mode);
+    }
+
     pub fn flush(&mut self) {
         if self.recompute_is_animating {
             self.doc.has_canvas = self.doc.compute_has_canvas();
@@ -1272,6 +1300,14 @@ impl<'doc> DocumentMutator<'doc> {
                 _ if has_custom_widget => {}
                 "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
                 "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
+                // An `<img>` added together with its `<source>` elements is not in the document
+                // yet, and loads its image once
+                "source" => {
+                    let images = doc.images_of_source(node_id);
+                    self.eager_op_queue
+                        .extend(images.into_iter().map(SpecialOp::LoadImage));
+                    return;
+                }
                 "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
                     self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
                 }
@@ -1336,6 +1372,12 @@ impl<'doc> DocumentMutator<'doc> {
             let NodeData::Element(ref mut element) = node.data else {
                 return;
             };
+            if element.name.local == local_name!("source") {
+                let images = doc.images_of_source(node_id);
+                self.eager_op_queue
+                    .extend(images.into_iter().map(SpecialOp::LoadImage));
+                return;
+            }
 
             match &element.special_data {
                 SpecialElementData::SubDocument(_) => {
@@ -1479,19 +1521,37 @@ impl<'doc> DocumentMutator<'doc> {
     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
     /// which usvg reads from the image cache when parsing the `<svg>`.
     fn load_image(&mut self, target_id: NodeId) {
+        let source = self.doc.update_image_source(target_id);
+        self.load_image_source(target_id, source.as_ref().map(|source| source.url.as_str()));
+    }
+
+    /// Choose the images again that a `<source>` in a `<picture>` can change
+    fn load_images_of_source(&mut self, source_id: NodeId) {
+        for img_id in self.doc.images_of_source(source_id) {
+            self.load_image(img_id);
+        }
+    }
+
+    /// Load the image at `url`, which is written as in the attribute it comes from
+    pub(crate) fn load_image_source(&mut self, target_id: NodeId, url: Option<&str>) {
         self.doc.remove_pending_image_waiter(target_id);
 
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
+        // Custom widgets replace the element's built-in tag-specific behaviour
+        #[cfg(feature = "custom-widget")]
+        if element.custom_widget_data().is_some() {
+            return;
+        }
         let is_html_img = element.is_html_img();
-        let raw_src = element.image_source_attr();
-        let has_src = raw_src.is_some();
-        let Some(src) = raw_src
-            .filter(|src| !src.is_empty())
-            .and_then(|src| self.doc.resolve_url(src))
+        let has_src =
+            element.image_source_attr().is_some() || self.doc.has_responsive_image(target_id);
+        let Some(src) = url
+            .filter(|url| !url.is_empty())
+            .and_then(|url| self.doc.resolve_url(url))
         else {
-            if is_html_img {
+            if is_html_img && !self.doc.keeps_image_on_failure(target_id) {
                 self.doc.nodes[target_id].clear_image_data();
                 if has_src {
                     let timestamp = self.doc.frame_time();
@@ -1514,6 +1574,7 @@ impl<'doc> DocumentMutator<'doc> {
                 SpecialElementData::Image(Box::new(cached_image.clone()));
             node.clear_layout_cache();
             node.insert_damage(ALL_DAMAGE);
+            self.doc.responsive_image_loaded(target_id);
             if is_html_img {
                 let timestamp = self.doc.frame_time();
                 self.doc.queue_ua_event(
@@ -2577,6 +2638,67 @@ mod test {
     }
 
     const HIDDEN_CSS: &str = "div { height: 10px; width: 100px } .hidden { display: none }";
+
+    /// `html > table > [cell; 2]`, ids `[table, cells..]`: the cells get an anonymous row.
+    fn table_with_anonymous_row(doc: &mut BaseDocument, css: &str) -> Vec<NodeId> {
+        doc.add_user_agent_stylesheet(crate::UserAgentStylesheet::parse(css));
+        let root_id = doc.root_node().id;
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html"), vec![]);
+        m.append_children(root_id, &[html]);
+        let table = div(&mut m, &[("class", "t")]);
+        let cells: Vec<NodeId> = (0..2).map(|_| div(&mut m, &[("class", "c")])).collect();
+        m.append_children(table, &cells);
+        m.append_children(html, &[table]);
+        std::iter::once(table).chain(cells).collect()
+    }
+
+    #[test]
+    fn restyling_a_table_keeps_its_anonymous_row() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let ids = table_with_anonymous_row(
+            &mut doc,
+            ".t { display: table } .c { display: table-cell; width: 10px; height: 10px }",
+        );
+        doc.resolve_at_frame_time();
+        let table = ids[0];
+        let rows = doc.nodes[table].anonymous_blocks.clone();
+        assert_eq!(rows.len(), 1);
+
+        doc.mutate()
+            .set_attribute(table, qual_name!("style"), "color: red");
+        doc.resolve_at_frame_time();
+
+        assert_eq!(
+            doc.nodes[table].anonymous_blocks, rows,
+            "a style change that does not affect the box tree must not rebuild the table"
+        );
+        assert_eq!(
+            doc.nodes[rows[0]].display_style().unwrap().inside(),
+            style::values::specified::box_::DisplayInside::TableRow
+        );
+    }
+
+    #[test]
+    fn border_collapse_change_rebuilds_the_table() {
+        check_incremental_restyle(
+            ".t { display: table; border: 2px solid } \
+             .c { display: table-cell; border: 4px solid; width: 10px; height: 10px } \
+             .x { border-collapse: collapse }",
+            |m| {
+                let root_id = m.doc.root_element().id;
+                let table = div(m, &[("class", "t")]);
+                let cells: Vec<NodeId> = (0..2).map(|_| div(m, &[("class", "c")])).collect();
+                m.append_children(table, &cells);
+                m.append_children(root_id, &[table]);
+                std::iter::once(table).chain(cells).collect()
+            },
+            |m, ids| m.set_attribute(ids[0], qual_name!("class"), "t x"),
+        );
+    }
 
     fn unhide(m: &mut DocumentMutator<'_>, ids: &[NodeId]) {
         m.clear_attribute(ids[0], qual_name!("class"));

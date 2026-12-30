@@ -53,7 +53,14 @@ fn from_html_parses_xml_prolog_as_html() {
 <head><meta charset="utf-8"><style>#p { width: 123px; margin: 0; height: 20px }</style></head>
 <body style="margin:0"><p id="p">a&nbsp;b<br>c</p></body>
 </html>"#;
-    let mut doc = HtmlDocument::from_html(html, config());
+    // An HTML document without a doctype is in quirks mode, where the body fills the viewport.
+    let mut doc = HtmlDocument::from_html(
+        html,
+        DocumentConfig {
+            quirks_mode: Some(blitz_dom::QuirksMode::NoQuirks),
+            ..config()
+        },
+    );
     doc.resolve_at_time_origin();
     let p_id = doc.query_selector("#p").unwrap().expect("#p");
     let body_id = doc.query_selector("body").unwrap().expect("body");

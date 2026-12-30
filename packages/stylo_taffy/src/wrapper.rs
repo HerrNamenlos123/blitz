@@ -34,6 +34,16 @@ bitflags! {
         const IS_BUTTON = 1 << 3;
         /// Whether the node is a button-type input whose label always uses block layout
         const IS_BUTTON_INPUT = 1 << 4;
+        /// The box is a table laid out with the collapsing border model, which has no padding and
+        /// no `border-spacing` (CSS 2.1 §17.6.2)
+        const COLLAPSED_BORDER_TABLE = 1 << 5;
+        /// The box is that of an inline element with blocks inside. It only holds them and the
+        /// anonymous blocks with the pieces of the element, which have its margin, border and
+        /// padding. Its sizes don't apply, as to any inline element.
+        const SPLIT_INLINE = 1 << 6;
+        /// The box is a table inside a cell without a width, where the percentage widths of the
+        /// columns don't count for the width of the table's content.
+        const IGNORES_COLUMN_PERCENTAGES = 1 << 7;
     }
 }
 
@@ -58,6 +68,27 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     /// `parent_size.width`, i.e. the containing block's block size.
     #[cfg(feature = "writing-mode")]
     pub percent_basis: Option<f32>,
+    /// The number of columns a table cell spans (HTML `colspan`)
+    #[cfg(feature = "table")]
+    pub colspan: u16,
+    /// The number of rows a table cell spans (HTML `rowspan`)
+    #[cfg(feature = "table")]
+    pub rowspan: u16,
+    /// The border widths of a table or cell in the collapsing border model, in place of the style's
+    #[cfg(feature = "table")]
+    pub collapsed_border: Option<taffy::Rect<f32>>,
+    /// A minimum height the quirks-mode rules give this box, in pixels, in the terms of the
+    /// box's own `box-sizing`. It replaces the style's own `min-height`, which is a floor as
+    /// well, so the larger of the two is what the rules ask for.
+    pub quirks_min_height: Option<f32>,
+    /// The height, in pixels, that the quirks-mode rules resolve this box's percentage height
+    /// to, in the terms of the box's own `box-sizing`.
+    pub quirks_height: Option<f32>,
+    /// Whether the block-start and block-end margins are the default ones of a quirks-mode
+    /// element, which the body and table cells ignore.
+    pub quirky_margins: taffy::Line<bool>,
+    /// Whether this box is the body or a table cell of a quirks-mode document.
+    pub ignores_quirky_margins: bool,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -86,6 +117,16 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             align_axis_is_inline: false,
             #[cfg(feature = "writing-mode")]
             percent_basis: None,
+            #[cfg(feature = "table")]
+            colspan: 1,
+            #[cfg(feature = "table")]
+            rowspan: 1,
+            #[cfg(feature = "table")]
+            collapsed_border: None,
+            quirks_min_height: None,
+            quirks_height: None,
+            quirky_margins: taffy::Line::FALSE,
+            ignores_quirky_margins: false,
         }
     }
 
@@ -102,6 +143,16 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             align_axis_is_inline: false,
             #[cfg(feature = "writing-mode")]
             percent_basis: None,
+            #[cfg(feature = "table")]
+            colspan: 1,
+            #[cfg(feature = "table")]
+            rowspan: 1,
+            #[cfg(feature = "table")]
+            collapsed_border: None,
+            quirks_min_height: None,
+            quirks_height: None,
+            quirky_margins: taffy::Line::FALSE,
+            ignores_quirky_margins: false,
         }
     }
 
@@ -249,24 +300,52 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Size {
+                width: taffy::Dimension::auto(),
+                height: taffy::Dimension::auto(),
+            };
+        }
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let mut size = self.size(taffy::Size {
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
-        })
+        });
+        if let Some(height) = self.quirks_height {
+            size.height = taffy::Dimension::length(height);
+        }
+        size
     }
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Size {
+                width: taffy::LengthPercentageAuto::auto(),
+                height: taffy::LengthPercentageAuto::auto(),
+            };
+        }
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let mut size = self.size(taffy::Size {
             width: convert::min_size(&position_styles.min_width),
             height: convert::min_size(&position_styles.min_height),
-        })
+        });
+        // The quirks-mode rules give the root and the body a minimum height that no
+        // declaration can say, so the layout sets it here (see blitz-dom's `layout::quirks`).
+        if let Some(min_height) = self.quirks_min_height {
+            size.height = taffy::LengthPercentageAuto::length(min_height);
+        }
+        size
     }
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Size {
+                width: taffy::LengthPercentageAuto::auto(),
+                height: taffy::LengthPercentageAuto::auto(),
+            };
+        }
         let position_styles = self.style.get_position();
         self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
@@ -276,12 +355,18 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn aspect_ratio(&self) -> Option<f32> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return None;
+        }
         let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio);
         self.layout_wm().logical_aspect_ratio(ratio)
     }
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Rect::ZERO.map(taffy::LengthPercentageAuto::length);
+        }
         let margin_styles = self.style.get_margin();
         self.rect(taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
@@ -293,6 +378,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        const NO_PADDING: StyleFlags =
+            StyleFlags::COLLAPSED_BORDER_TABLE.union(StyleFlags::SPLIT_INLINE);
+        if self.flags.intersects(NO_PADDING) {
+            return taffy::Rect::ZERO.map(taffy::LengthPercentage::length);
+        }
         let padding_styles = self.style.get_padding();
         if let Some(basis) = self.percent_basis() {
             let resolve = |value: &stylo::LengthPercentage| {
@@ -318,6 +408,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Rect::ZERO.map(taffy::LengthPercentage::length);
+        }
+        #[cfg(feature = "table")]
+        if let Some(border) = self.collapsed_border {
+            return self.rect(border.map(taffy::LengthPercentage::length));
+        }
         let border_styles = self.style.get_border();
         self.rect(taffy::Rect {
             left: convert::border(
@@ -337,6 +434,66 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
                 border_styles.border_bottom_style,
             ),
         })
+    }
+}
+
+// Table style impls
+#[cfg(feature = "table")]
+impl<T: Deref<Target = ComputedValues>> taffy::TableContainerStyle for TaffyStyloStyle<T> {
+    #[inline]
+    fn border_spacing(&self) -> taffy::Size<taffy::LengthPercentage> {
+        if self.flags.contains(StyleFlags::COLLAPSED_BORDER_TABLE) {
+            return taffy::Size::ZERO.map(taffy::LengthPercentage::length);
+        }
+        let spacing = &self.style.get_inherited_table().border_spacing.0;
+        let spacing = taffy::Size {
+            width: spacing.width.px(),
+            height: spacing.height.px(),
+        };
+        self.size(spacing).map(taffy::LengthPercentage::length)
+    }
+
+    #[inline]
+    fn table_layout(&self) -> taffy::TableLayout {
+        convert::table_layout(self.style.clone_table_layout())
+    }
+
+    #[inline]
+    fn ignores_percentages_in_content_width(&self) -> bool {
+        self.flags.contains(StyleFlags::IGNORES_COLUMN_PERCENTAGES)
+    }
+}
+
+#[cfg(feature = "table")]
+impl<T: Deref<Target = ComputedValues>> taffy::TableItemStyle for TaffyStyloStyle<T> {
+    #[inline]
+    fn table_role(&self) -> taffy::TableRole {
+        convert::table_role(self.style.clone_display())
+    }
+
+    #[inline]
+    fn align_content(&self) -> taffy::AlignContent {
+        taffy::BlockContainerStyle::align_content(self)
+    }
+
+    #[inline]
+    fn colspan(&self) -> u16 {
+        self.colspan
+    }
+
+    #[inline]
+    fn rowspan(&self) -> u16 {
+        self.rowspan
+    }
+
+    #[inline]
+    fn visibility(&self) -> taffy::Visibility {
+        convert::visibility(self.style.clone_visibility())
+    }
+
+    #[inline]
+    fn caption_side(&self) -> taffy::CaptionSide {
+        convert::caption_side(self.style.get_inherited_table().caption_side)
     }
 }
 
@@ -377,6 +534,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
     fn justify_items(&self) -> taffy::AlignItems {
         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
             .unwrap_or(taffy::AlignItems::NORMAL)
+    }
+
+    #[inline]
+    fn ignores_quirky_margins(&self) -> bool {
+        self.ignores_quirky_margins
     }
 }
 
@@ -450,6 +612,17 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
         }
     }
 
+    /// Sets the minimum height the quirks-mode rules give this box, in pixels and in the terms
+    /// of the box's own `box-sizing`.
+    pub fn set_quirks_min_height(&mut self, min_height: f32) {
+        self.quirks_min_height = Some(min_height);
+    }
+
+    /// Sets the height the quirks-mode rules resolve this box's percentage height to.
+    pub fn set_quirks_height(&mut self, height: f32) {
+        self.quirks_height = Some(height);
+    }
+
     /// Item alignment in the layout writing mode's block axis. With the feature on, `self-start`/`self-end`
     /// are resolved here against
     /// the node's own writing mode because Taffy treats its block axis as having no direction.
@@ -482,6 +655,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn is_table(&self) -> bool {
         convert::is_table(self.effective_display())
+    }
+
+    #[inline]
+    fn quirky_margins(&self) -> taffy::Line<bool> {
+        self.quirky_margins
     }
 
     #[inline]

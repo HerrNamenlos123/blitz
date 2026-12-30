@@ -1,0 +1,20 @@
+/* The rules of the user agent stylesheet that apply in quirks mode only.
+   https://html.spec.whatwg.org/multipage/rendering.html#tables-2 */
+
+@namespace url(http://www.w3.org/1999/xhtml);
+
+/* Tables do not inherit the text styles of the page around them. */
+table {
+    font-weight: initial;
+    font-style: initial;
+    font-variant: initial;
+    font-size: initial;
+    line-height: initial;
+    white-space: initial;
+    text-align: initial;
+}
+
+/* https://html.spec.whatwg.org/multipage/rendering.html#form-controls */
+form {
+    margin-block-end: 1em;
+}

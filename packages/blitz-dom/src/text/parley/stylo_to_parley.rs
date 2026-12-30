@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use style::values::computed::Length;
 
 use crate::node::TextBrush;
+use crate::stylo::presentational_hints::MIDDLE_ON_BASELINE;
 
 // Module of type aliases so we can refer to stylo types with nicer names
 pub(crate) mod stylo {
@@ -427,13 +428,13 @@ pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalA
         stylo::AlignmentBaseline::TextTop => parley::AlignmentBaseline::TextTop,
         stylo::AlignmentBaseline::TextBottom => parley::AlignmentBaseline::TextBottom,
         stylo::AlignmentBaseline::Middle => parley::AlignmentBaseline::Middle,
+        MIDDLE_ON_BASELINE => parley::AlignmentBaseline::MiddleOnBaseline,
         // TODO: Parley has no modern baseline metrics yet (these values are behind
         // Stylo's `layout.css.baseline-metric.modern.enabled` pref). Approximate them.
         stylo::AlignmentBaseline::Alphabetic | stylo::AlignmentBaseline::Mathematical => {
             parley::AlignmentBaseline::Baseline
         }
         stylo::AlignmentBaseline::Ideographic => parley::AlignmentBaseline::TextBottom,
-        stylo::AlignmentBaseline::Central => parley::AlignmentBaseline::Middle,
         stylo::AlignmentBaseline::Hanging => parley::AlignmentBaseline::TextTop,
     };
     let shift = match box_styles.get_baseline_shift() {
@@ -486,7 +487,8 @@ pub(crate) fn style(
     let font_size = font_styles.font_size.used_size.0.px();
     let line_height = match font_styles.line_height {
         stylo::LineHeight::Normal => parley::LineHeight::NORMAL,
-        stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
+        // The computed font size, which can differ from the one the text is shaped at
+        stylo::LineHeight::Number(num) => parley::LineHeight::Absolute(num.0 * font_size),
         stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
     };
     let vertical_align = self::vertical_align(style);

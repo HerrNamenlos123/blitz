@@ -4,7 +4,7 @@ use blitz_test_harness::{Harness, HarnessOptions};
 fn inline_boxes_and_line_breaks_use_css_pixels_at_fractional_scale() {
     for scale in [1.0, 1.25, 2.0] {
         let harness = Harness::from_html_with(
-            r#"<div style="width: 100px; padding: 0 4px; font: 16px/20px monospace">
+            r#"<!DOCTYPE html><div style="width: 100px; padding: 0 4px; font: 16px/20px monospace">
                 <span id="first" style="display: inline-block; width: 60px; height: 10px; vertical-align: top"></span>
                 <span id="second" style="display: inline-block; width: 60px; height: 10px; vertical-align: top"></span>
             </div>"#,

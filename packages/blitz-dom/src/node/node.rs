@@ -32,6 +32,7 @@ use style::shared_lock::SharedRwLock;
 use style::stylesheets::UrlExtraData;
 use style::values::computed::Display as StyloDisplay;
 use style::values::computed::Rotate;
+use style::values::computed::Size as StyloSize;
 use style::values::generics::transform::{Scale, Translate};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_dom::ElementState;
@@ -60,8 +61,13 @@ bitflags! {
         const IS_TABLE_ROOT = 0b00000010;
         /// Whether the node is "in the document" (~= has a parent and isn't a template node)
         const IS_IN_DOCUMENT = 0b00000100;
-        /// Whether the node is an inline box whose in-flow content is block-level only
-        const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
+        /// Whether the node is an inline element split by blocks inside it: a block box that holds
+        /// them, and an anonymous block for each run of inline content between them
+        const IS_SPLIT_INLINE = 0b00001000;
+        /// Whether the node is the anonymous block with the start of a split inline element
+        const HAS_SPLIT_START = 0b00010000;
+        /// Whether the node is the anonymous block with the end of a split inline element
+        const HAS_SPLIT_END = 0b00100000;
     }
 }
 
@@ -85,7 +91,7 @@ impl NodeFlags {
     pub fn reset_construction_flags(&mut self) {
         self.remove(Self::IS_INLINE_ROOT);
         self.remove(Self::IS_TABLE_ROOT);
-        self.remove(Self::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+        self.remove(Self::IS_SPLIT_INLINE);
     }
 }
 
@@ -584,12 +590,48 @@ impl Node {
             .any(|&child_id| self.tree()[child_id].is_or_contains_block())
     }
 
-    /// Whether box-tree construction found this to be an inline box with block-level in-flow content only.
-    /// It is laid out as a block box, so its own background and borders must not be painted
-    /// over that content. Inline text or inline children keep the painting.
-    pub fn is_inline_with_only_block_children(&self) -> bool {
-        self.flags
-            .contains(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN)
+    /// Whether this is an inline element split by blocks inside it. Its box is a block without
+    /// margin, border and padding, and those are painted on the pieces between the blocks, together
+    /// with the background.
+    pub fn is_split_inline(&self) -> bool {
+        self.flags.contains(NodeFlags::IS_SPLIT_INLINE)
+    }
+
+    /// The split inline element that this anonymous block has inline content of
+    pub(crate) fn split_inline_owner(&self) -> Option<&Node> {
+        if self.data.kind() != NodeKind::AnonymousBlock {
+            return None;
+        }
+        let owner = self.tree().get(self.parent?)?;
+        owner.is_split_inline().then_some(owner)
+    }
+
+    /// Whether the start (or the end) of a split inline element comes with this child of it: there
+    /// is nothing before (or after) the child that has a box in the flow.
+    pub(crate) fn is_outermost_flow_child(&self, child_id: NodeId, at_start: bool) -> bool {
+        let has_box = |id: &NodeId| {
+            let node = &self.tree()[*id];
+            node.data.kind() != NodeKind::Comment
+                && !node.is_collapsible_whitespace_node()
+                && !node.is_out_of_flow()
+                && !node.is_floating()
+                && node.display_style().is_none_or(|d| !d.is_none())
+        };
+        let children = (self.before().into_iter())
+            .chain(self.children.iter().copied())
+            .chain(self.after());
+        let children: Vec<NodeId> = children.filter(has_box).collect();
+        let outermost = if at_start {
+            children.first()
+        } else {
+            children.last()
+        };
+        outermost == Some(&child_id)
+    }
+
+    fn is_floating(&self) -> bool {
+        self.primary_styles()
+            .is_some_and(|s| s.clone_float().is_floating())
     }
 
     pub fn is_whitespace_node(&self) -> bool {
@@ -1270,17 +1312,50 @@ impl Node {
                 flags |= inline_layout.span_cb_flags;
             }
         }
+        if self.is_split_inline() {
+            flags |= stylo_taffy::StyleFlags::SPLIT_INLINE;
+        }
+
+        let mut collapsed_border = None;
+        let mut spans = None;
+        match styles.clone_display().inside() {
+            DisplayInside::TableCell => {
+                spans = Some(crate::layout::table::cell_spans_of(self));
+                // `border-collapse` applies to tables: the table's own value sets the border model
+                // of its cells, whatever a cell declares or inherits from a row that declares it
+                collapsed_border = self
+                    .table_ancestor()
+                    .and_then(|table| table.table_context()?.collapsed_cell_border(self.id));
+            }
+            DisplayInside::TableColumn | DisplayInside::TableColumnGroup => {
+                spans = Some((crate::layout::table::column_span_of(self), 1));
+            }
+            DisplayInside::Table => {
+                if let Some(borders) = self.table_context().and_then(|ctx| ctx.collapsed.as_ref()) {
+                    flags |= stylo_taffy::StyleFlags::COLLAPSED_BORDER_TABLE;
+                    collapsed_border = Some(borders.table);
+                }
+                if self.ignores_column_percentages() {
+                    flags |= stylo_taffy::StyleFlags::IGNORES_COLUMN_PERCENTAGES;
+                }
+            }
+            _ => {}
+        }
 
         #[cfg(feature = "writing-mode")]
-        {
+        let mut style = {
             // Own-layout_wm by default: the node's own algorithm reads its style in its own axes
             let layout_wm = styles.writing_mode;
             stylo_taffy::TaffyStyloStyle::new_in(styles, flags, layout_wm)
-        }
+        };
         #[cfg(not(feature = "writing-mode"))]
-        {
-            stylo_taffy::TaffyStyloStyle::new(styles, flags)
+        let mut style = stylo_taffy::TaffyStyloStyle::new(styles, flags);
+        if let Some((colspan, rowspan)) = spans {
+            style.colspan = colspan;
+            style.rowspan = rowspan;
         }
+        style.collapsed_border = collapsed_border;
+        style
     }
 
     /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing
@@ -1744,6 +1819,29 @@ impl Node {
                         });
                     }
                 }
+
+                // The padding and border of an inline element reach beyond its line
+                if !clips_point && !ild.boxed_spans.is_empty() {
+                    let fragments = self.inline_span_fragments();
+                    let hit = fragments.iter().rev().find(|fragment| {
+                        let area = &fragment.border_box;
+                        (area.left..area.right).contains(&x)
+                            && (area.top..area.bottom).contains(&y)
+                            && self.tree().get(fragment.node_id).is_some_and(|node| {
+                                node.primary_styles().is_some_and(|style| {
+                                    style.clone_pointer_events() != PointerEvents::None
+                                })
+                            })
+                    });
+                    if let Some(fragment) = hit {
+                        return Some(HitResult {
+                            node_id: fragment.node_id,
+                            x,
+                            y,
+                            is_text: false,
+                        });
+                    }
+                }
             }
         }
 
@@ -1758,6 +1856,87 @@ impl Node {
         }
 
         None
+    }
+
+    /// The table this table part is laid out by: its nearest layout ancestor that is one.
+    pub(crate) fn table_ancestor(&self) -> Option<&Node> {
+        let mut node = self;
+        loop {
+            node = self.tree().get(node.layout_parent.get()?)?;
+            let is_table = node
+                .primary_styles()
+                .is_some_and(|styles| styles.clone_display().inside() == DisplayInside::Table);
+            if is_table {
+                return Some(node);
+            }
+        }
+    }
+
+    /// Whether this table is inside a cell that takes its width from its content. Percentage widths
+    /// of the columns then don't make the table wider, as in Chrome ("a table contained inside a
+    /// cell doesn't bloat its maximum width").
+    fn ignores_column_percentages(&self) -> bool {
+        let width_of = |node: &Node| {
+            let style = node.primary_styles()?;
+            Some(style.get_position().width.clone())
+        };
+        let is_auto = |node: &Node| width_of(node).is_none_or(|width| width.is_auto());
+        let has_percentage = |node: &Node| match width_of(node) {
+            Some(StyloSize::LengthPercentage(width)) => width.0.to_length().is_none(),
+            _ => false,
+        };
+        let is_flexible = |node: &Node| is_auto(node) || has_percentage(node);
+        let layout_parent = |node: &Node| self.tree().get(node.layout_parent.get()?);
+        let is_cell = |node: &Node| {
+            let display = node.primary_styles().map(|style| style.clone_display());
+            display.is_some_and(|display| display.inside() == DisplayInside::TableCell)
+        };
+
+        let mut table = self;
+        while is_flexible(table) && !table.is_out_of_flow() {
+            let mut container = layout_parent(table);
+            while let Some(node) = container
+                && !is_cell(node)
+            {
+                if !is_auto(node) || node.is_out_of_flow() {
+                    return false;
+                }
+                container = layout_parent(node);
+            }
+            let Some(cell) = container.filter(|cell| is_flexible(cell)) else {
+                return false;
+            };
+            let Some(outer) = cell.table_ancestor() else {
+                return false;
+            };
+            let colspan = crate::layout::table::cell_spans_of(cell).0;
+            if !is_auto(table) || colspan > 1 || is_auto(outer) {
+                return true;
+            }
+            table = outer;
+        }
+        false
+    }
+
+    /// The table-level data, if this is the root of a table.
+    pub fn table_context(&self) -> Option<&crate::layout::table::TableContext> {
+        match &self.element_data()?.special_data {
+            crate::node::SpecialElementData::TableRoot(context) if self.flags.is_table_root() => {
+                Some(context)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is a table or cell whose borders are collapsed with the ones beside it, so that
+    /// the table paints them.
+    pub fn has_collapsed_borders(&self) -> bool {
+        match self.primary_styles().map(|s| s.clone_display().inside()) {
+            Some(DisplayInside::Table) => self.table_context(),
+            Some(DisplayInside::TableCell) => self.table_ancestor().and_then(Self::table_context),
+            _ => None,
+        }
+        .is_some_and(|context| context.collapsed.is_some())
     }
 
     /// Find the inline root ancestor of this node (or self if this is an inline root).
@@ -1820,7 +1999,8 @@ impl Node {
         let Some(element) = self.element_data() else {
             return false;
         };
-        if self.flags.is_inline_root()
+        if self.data.kind() == NodeKind::AnonymousBlock
+            || self.flags.is_inline_root()
             || crate::layout::replaced::is_inline_box_element(&element.name.local)
         {
             return false;
@@ -1892,103 +2072,28 @@ impl Node {
     ///
     /// Returns `None` for nodes that have their own layout box.
     pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
-        use parley::PositionedLayoutItem;
-
         if !self.is_non_atomic_inline() {
             return None;
         }
 
         let inline_root = self.inline_root_ancestor()?;
         let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
-        let layout = &inline_layout.layout;
-        let scale = layout.scale();
-
-        // Walk up the DOM parent chain from `id` to check whether it is (or is
-        // inside) the target node, stopping at the inline root.
-        let inline_root_id = inline_root.id;
-        let is_in_target = move |mut id: NodeId| -> bool {
-            loop {
-                if id == self.id {
-                    return true;
-                }
-                if id == inline_root_id {
-                    return false;
-                }
-                match self.with(id).parent {
-                    Some(parent) => id = parent,
-                    None => return false,
-                }
-            }
-        };
-
         let root_layout = inline_root.unrounded_layout();
         let content_box_inset = root_layout.padding + root_layout.border;
         let origin_x = content_box_inset.left;
         let origin_y = content_box_inset.top + inline_layout.block_offset;
 
-        fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
-            *acc = Some(match *acc {
-                Some(rect) => taffy::Rect {
-                    left: rect.left.min(left),
-                    top: rect.top.min(top),
-                    right: rect.right.max(right),
-                    bottom: rect.bottom.max(bottom),
-                },
-                None => taffy::Rect {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-            });
-        }
-
-        // One rect per line box: the union of all of the target's fragments on that line
-        Some(layout.lines().filter_map(move |line| {
-            let line_metrics = line.metrics();
-            let mut line_rect: Option<taffy::Rect<f32>> = None;
-
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if !is_in_target(glyph_run.style().brush.id) {
-                            continue;
-                        }
-                        let x0 = glyph_run.offset();
-                        let x1 = x0 + glyph_run.advance();
-                        // Use the line box's block extent rather than the
-                        // run's font ascent/descent: fonts with small
-                        // typographic metrics would otherwise produce rects
-                        // that clip the rendered glyphs. This matches the
-                        // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
-                        union(&mut line_rect, x0, y0, x1, y1);
-                    }
-                    PositionedLayoutItem::InlineBox(inline_box) => {
-                        if !is_in_target(NodeId::from_u64(inline_box.id)) {
-                            continue;
-                        }
-                        let x0 = inline_box.x;
-                        let y0 = inline_box.y;
-                        union(
-                            &mut line_rect,
-                            x0,
-                            y0,
-                            x0 + inline_box.width,
-                            y0 + inline_box.height,
-                        );
-                    }
-                }
-            }
-
-            line_rect.map(|rect| taffy::Rect {
-                left: origin_x + rect.left / scale,
-                top: origin_y + rect.top / scale,
-                right: origin_x + rect.right / scale,
-                bottom: origin_y + rect.bottom / scale,
-            })
-        }))
+        let fragments = inline_root.inline_span_fragments().into_iter();
+        Some(
+            fragments
+                .filter(|fragment| fragment.node_id == self.id)
+                .map(move |fragment| taffy::Rect {
+                    left: origin_x + fragment.border_box.left,
+                    top: origin_y + fragment.border_box.top,
+                    right: origin_x + fragment.border_box.right,
+                    bottom: origin_y + fragment.border_box.bottom,
+                }),
+        )
     }
 
     /// CSSOM View's `offsetLeft`/`offsetTop`: the offset of this node's border box from the

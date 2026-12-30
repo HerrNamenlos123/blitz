@@ -9,6 +9,7 @@ use crate::net::{
 };
 use crate::node::scrollbar::ScrollbarFade;
 use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
+use crate::responsive_images::ResponsiveImage;
 use crate::scrolling::{ScrollAnimationState, ScrollTarget};
 use crate::selection::TextSelection;
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
@@ -291,6 +292,11 @@ pub struct BaseDocument {
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
+    /// The rendering mode the document is in (see [`QuirksMode`]).
+    pub(crate) quirks_mode: QuirksMode,
+    /// Whether the mode was given by [`DocumentConfig::quirks_mode`], in which case the
+    /// parsed doctype does not change it.
+    pub(crate) quirks_mode_is_fixed: bool,
 
     // Events
     pub(crate) tx: Sender<DocumentEvent>,
@@ -413,6 +419,8 @@ pub struct BaseDocument {
     pub(crate) has_changes: bool,
     /// Set of changed nodes for updating the accessibility tree
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
+    /// Tables whose collapsed borders are resolved once all boxes are constructed
+    pub(crate) deferred_collapsed_tables: Vec<NodeId>,
 
     /// Nodes that contain custom widgets
     #[cfg(feature = "custom-widget")]
@@ -428,6 +436,9 @@ pub struct BaseDocument {
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
     pub(crate) pending_images: HashMap<String, PendingImage>,
+
+    /// The state of every `<img>` with a `srcset`
+    pub(crate) responsive_images: HashMap<NodeId, ResponsiveImage>,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -529,7 +540,9 @@ impl BaseDocument {
         let viewport = config.viewport.unwrap_or_default();
         let media_type = config.media_type.unwrap_or_else(MediaType::screen);
         let device = make_device(&viewport, media_type.clone(), font_ctx.clone());
-        let stylist = Stylist::new(device, QuirksMode::NoQuirks);
+        let quirks_mode_is_fixed = config.quirks_mode.is_some();
+        let quirks_mode = config.quirks_mode.unwrap_or(QuirksMode::NoQuirks);
+        let stylist = Stylist::new(device, quirks_mode);
         let snapshots = SnapshotMap::new();
         let nodes = Box::new(NodeTree::new());
         let guard = SharedRwLock::new();
@@ -577,6 +590,8 @@ impl BaseDocument {
             time_origin: config.time_origin,
             frame_time: config.time_origin,
             subdocument_depth: config.subdocument_depth,
+            quirks_mode,
+            quirks_mode_is_fixed,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
@@ -611,8 +626,10 @@ impl BaseDocument {
 
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
+            deferred_collapsed_tables: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            responsive_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
@@ -644,11 +661,17 @@ impl BaseDocument {
 
         // Initialise document with root Document node
         doc.root_node_id = doc.create_node(NodeData::Document(Box::default()));
+        // The document node carries the mode, so that the style engine can ask the document
+        // which mode it is in (see `BlitzNode::quirks_mode`).
+        if let NodeData::Document(data) = &mut doc.root_node_mut().data {
+            data.quirks_mode = quirks_mode;
+        }
         doc.root_node_mut().flags.insert(NodeFlags::IS_IN_DOCUMENT);
 
         for sheet in config.ua_stylesheets {
             doc.add_user_agent_stylesheet(sheet);
         }
+        doc.sync_quirks_stylesheet();
 
         // Stylo data on the root node container is needed to render the node
         let stylo_element_data = StyloElementData {
@@ -752,6 +775,43 @@ impl BaseDocument {
         &self.stylist
     }
 
+    /// The rendering mode the document is in.
+    ///
+    /// A document with no doctype, or with a doctype from before HTML 4, is a quirks-mode
+    /// document, which browsers lay out by the rules of the quirks standard
+    /// (<https://quirks.spec.whatwg.org/>) rather than by the CSS rules alone. The mode comes
+    /// from the parsed doctype, unless [`DocumentConfig::quirks_mode`] sets it, and the rules themselves are applied by the
+    /// layout.
+    pub fn quirks_mode(&self) -> QuirksMode {
+        self.quirks_mode
+    }
+
+    /// Sets the mode the parser found in the document's doctype. A mode given by
+    /// [`DocumentConfig::quirks_mode`] takes precedence over it.
+    pub(crate) fn set_parsed_quirks_mode(&mut self, quirks_mode: QuirksMode) {
+        if self.quirks_mode_is_fixed {
+            return;
+        }
+        self.quirks_mode = quirks_mode;
+        self.stylist.set_quirks_mode(quirks_mode);
+        if let NodeData::Document(data) = &mut self.root_node_mut().data {
+            data.quirks_mode = quirks_mode;
+        }
+        self.sync_quirks_stylesheet();
+    }
+
+    /// Adds the quirks-mode rules to the default user-agent stylesheet, or removes them.
+    fn sync_quirks_stylesheet(&mut self) {
+        let has_default = self
+            .useragent_stylesheets()
+            .any(|sheet| *sheet == UserAgentStylesheet::default_sheet().0);
+        if has_default && self.quirks_mode == QuirksMode::Quirks {
+            self.add_user_agent_stylesheet(UserAgentStylesheet::quirks_sheet());
+        } else {
+            self.remove_user_agent_stylesheet(&UserAgentStylesheet::quirks_sheet());
+        }
+    }
+
     pub fn tree(&self) -> &NodeTree {
         &self.nodes
     }
@@ -833,8 +893,7 @@ impl BaseDocument {
     fn node_matches_image_url(&self, node_id: NodeId, request_url: &str) -> bool {
         self.get_node(node_id)
             .filter(|node| node.flags.is_in_document())
-            .and_then(|node| node.element_data())
-            .and_then(|el| el.image_source_attr())
+            .and_then(|_| self.current_image_source(node_id))
             .filter(|src| !src.is_empty())
             .and_then(|src| self.resolve_url(src))
             .is_some_and(|resolved| resolved.as_str() == request_url)
@@ -1328,6 +1387,7 @@ impl BaseDocument {
     /// it so that stale NodeIds are never dereferenced after the slot is freed.
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
+        self.responsive_images.remove(&node_id);
         self.nodes.remove(node_id)
     }
 
@@ -1896,6 +1956,7 @@ impl BaseDocument {
                     node.clear_layout_cache();
                     node.insert_damage(ALL_DAMAGE);
 
+                    self.responsive_image_loaded(node_id);
                     if is_html_img {
                         self.queue_ua_event(node_id, DomEventData::Load, timestamp);
                     }
@@ -1930,7 +1991,10 @@ impl BaseDocument {
         let timestamp = self.frame_time();
 
         for (node_id, image_type) in waiting_nodes {
-            if image_type == ImageType::Image && self.node_matches_image_url(node_id, request_url) {
+            if image_type == ImageType::Image
+                && self.node_matches_image_url(node_id, request_url)
+                && !self.keeps_image_on_failure(node_id)
+            {
                 let node = &mut self.nodes[node_id];
                 let element = node.element_data().unwrap();
                 #[cfg(feature = "custom-widget")]
@@ -2962,6 +3026,7 @@ impl BaseDocument {
         let viewport_units_changed =
             old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
         self.restyle_for_device_change(viewport_units_changed);
+        self.update_responsive_images();
 
         if viewport_size_changed && std::mem::replace(&mut self.viewport_initialized, true) {
             self.queue_ua_event(
@@ -4274,13 +4339,13 @@ mod picture_display_tests {
 }
 
 #[cfg(test)]
-mod inline_with_only_block_children_tests {
+mod split_inline_tests {
     use super::*;
     use crate::qual_name;
     use blitz_traits::shell::ColorScheme;
 
     #[test]
-    fn inline_with_only_block_children_is_detected() {
+    fn split_inline_is_detected() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4355,21 +4420,19 @@ mod inline_with_only_block_children_tests {
         drop(mutator);
 
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[inline_with_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_whitespace_and_block].is_inline_with_only_block_children());
-        assert!(!doc.nodes[inline_with_text_and_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_nested_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_comment_and_block].is_inline_with_only_block_children());
-        assert!(
-            !doc.nodes[inline_with_contents_text_and_block].is_inline_with_only_block_children()
-        );
-        assert!(!doc.nodes[inline_with_text].is_inline_with_only_block_children());
-        assert!(!doc.nodes[empty_inline].is_inline_with_only_block_children());
-        assert!(!doc.nodes[block_with_block].is_inline_with_only_block_children());
+        assert!(doc.nodes[inline_with_block].is_split_inline());
+        assert!(doc.nodes[inline_with_whitespace_and_block].is_split_inline());
+        assert!(doc.nodes[inline_with_text_and_block].is_split_inline());
+        assert!(doc.nodes[inline_with_nested_block].is_split_inline());
+        assert!(doc.nodes[inline_with_comment_and_block].is_split_inline());
+        assert!(doc.nodes[inline_with_contents_text_and_block].is_split_inline());
+        assert!(!doc.nodes[inline_with_text].is_split_inline());
+        assert!(!doc.nodes[empty_inline].is_split_inline());
+        assert!(!doc.nodes[block_with_block].is_split_inline());
     }
 
     #[test]
-    fn inline_with_only_block_children_follows_child_edits() {
+    fn split_inline_follows_child_edits() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4387,28 +4450,26 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(body, &[span]);
         let text = mutator.create_text_node("text");
         mutator.append_children(span, &[text]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+        assert!(!doc.nodes[span].is_split_inline());
+
+        let mut mutator = doc.mutate();
         let block_child = mutator.create_element(qual_name!("div"), vec![]);
         mutator.append_children(span, &[block_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(doc.nodes[span].is_split_inline());
 
         let mut mutator = doc.mutate();
-        mutator.remove_and_drop_node(text);
+        mutator.remove_and_drop_node(block_child);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
-
-        let mut mutator = doc.mutate();
-        let inline_child = mutator.create_element(qual_name!("span"), vec![]);
-        mutator.append_children(span, &[inline_child]);
-        drop(mutator);
-        doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!doc.nodes[span].is_split_inline());
     }
 
     #[test]
-    fn inline_with_only_block_children_follows_text_edits() {
+    fn split_inline_follows_text_edits() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4430,17 +4491,26 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(span, &[block_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
+        let boxes = |doc: &BaseDocument| {
+            doc.nodes[span]
+                .layout_children
+                .borrow()
+                .as_ref()
+                .map(|c| c.len())
+        };
+        assert!(doc.nodes[span].is_split_inline());
+        assert_eq!(boxes(&doc), Some(1));
 
         let mut mutator = doc.mutate();
         mutator.append_text_to_node(whitespace, "x").unwrap();
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(doc.nodes[span].is_split_inline());
+        assert_eq!(boxes(&doc), Some(2));
     }
 
     #[test]
-    fn inline_with_only_block_children_follows_contents_descendant_edits() {
+    fn split_inline_follows_contents_descendant_edits() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4458,20 +4528,18 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(body, &[span]);
         let contents = mutator.create_element(qual_name!("b"), vec![]);
         mutator.append_children(span, &[contents]);
-        let block_in_contents = mutator.create_element(qual_name!("div"), vec![]);
-        mutator.append_children(contents, &[block_in_contents]);
-        let block_child = mutator.create_element(qual_name!("div"), vec![]);
-        mutator.append_children(span, &[block_child]);
-        drop(mutator);
-        doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
-
-        let mut mutator = doc.mutate();
         let text = mutator.create_text_node("text");
         mutator.append_children(contents, &[text]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!doc.nodes[span].is_split_inline());
+
+        let mut mutator = doc.mutate();
+        let block = mutator.create_element(qual_name!("div"), vec![]);
+        mutator.append_children(contents, &[block]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[span].is_split_inline());
     }
 }
 

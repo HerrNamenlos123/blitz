@@ -114,3 +114,28 @@ fn rotated_text_decoration_still_paints() {
         "rotated solid text decoration should still paint via stroke fallback (got {non_white} pixels)"
     );
 }
+
+/// How many separate parts the underline of `text` has
+fn underline_parts(text: &str, css: &str) -> usize {
+    let html = format!(
+        r#"<html><body style="margin:0;background:#fff;font:20px/40px sans-serif">
+            <u style="color:transparent;text-decoration:underline solid #000 2px;{css}">{text}</u>"#
+    );
+    let (rgba, w, h) = render_html(&html, 200, 40, 1.0);
+    let is_black = |x: u32, y: u32| rgba[((y * w + x) * 4) as usize] == 0;
+    let row = (0..h).find(|y| (0..w).any(|x| is_black(x, *y)));
+    let row = row.expect("an underline");
+    (0..w)
+        .filter(|x| is_black(*x, row) && (*x == 0 || !is_black(*x - 1, row)))
+        .count()
+}
+
+#[test]
+fn an_underline_leaves_room_for_descenders() {
+    assert_eq!(underline_parts("nnnn", ""), 1);
+    assert_eq!(underline_parts("nnpnn", ""), 2);
+    assert_eq!(underline_parts("nn@nn", ""), 2);
+    assert_eq!(underline_parts("nnpnnpnn", ""), 3);
+    // Below the descenders there is nothing to leave room for
+    assert_eq!(underline_parts("nnpnn", "text-underline-offset:12px"), 1);
+}
