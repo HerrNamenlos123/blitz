@@ -42,6 +42,18 @@ fn lighten(color: Color) -> Color {
     Color::new([r * multiplier, g * multiplier, b * multiplier, a])
 }
 
+/// The base colour of a bevelled border without a colour of its own. Chrome shades this light grey
+/// rather than the text colour, which is what makes an `<hr>` a light grey line.
+const BEVEL_BASE_COLOR: Color = Color::from_rgb8(238, 238, 238);
+
+/// Whether the border style is drawn as a bevel, with lighter and darker edges.
+fn is_beveled(style: BorderStyle) -> bool {
+    matches!(
+        style,
+        BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge
+    )
+}
+
 /// The colour of a single edge of an `inset`/`outset` border.
 ///
 /// An `outset` border is raised: the top/left edges use the "lighter" shade and
@@ -159,7 +171,11 @@ impl ElementCx<'_, '_> {
         let current_color = self.style.clone_color();
         let side = |style: BorderStyle, color: &StyloColor| BorderSide {
             style,
-            color: color.resolve_to_absolute(&current_color).as_srgb_color(),
+            color: if is_beveled(style) && color.is_currentcolor() {
+                BEVEL_BASE_COLOR
+            } else {
+                color.resolve_to_absolute(&current_color).as_srgb_color()
+            },
         };
         let sides = [
             side(border.border_top_style, &border.border_top_color),
