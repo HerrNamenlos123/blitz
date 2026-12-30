@@ -9,7 +9,8 @@ use std::{
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{
-    FloatedBox, FontContext, InlineBox, LayoutContext, LineBreakContext, WhiteSpaceCollapse,
+    FloatedBox, FontContext, InlineBox, LayoutContext, LineBreakContext, LineHeight,
+    WhiteSpaceCollapse,
 };
 use style::{
     computed_values::position::T as PositionProperty,
@@ -21,7 +22,7 @@ use style::{
 use stylo_taffy::CopyStyleGetters;
 
 use crate::{
-    NodeData,
+    NodeData, QuirksMode,
     layout::list::BULLET_FONT_FAMILY,
     layout::replaced::is_inline_box_element,
     node::{
@@ -126,12 +127,76 @@ fn build_pair_chromium_flags(text: &str, unrestricted_ranges: &[Range<usize>]) -
     flags
 }
 
+/// Whether every line of the inline root holds an inline-level box, such as an image, and no
+/// text, so that the line height calculation quirk applies to all of them
+/// (<https://quirks.spec.whatwg.org/#the-line-height-calculation-quirk>): in quirks and
+/// limited-quirks mode such a line is only as tall as its boxes. Mail relies on it for sliced
+/// images, whose doctype is typically XHTML 1.0 Transitional.
+///
+/// The quirk is per line, but lines are only known after shaping. A root that mixes text and
+/// boxes on different lines is therefore laid out without it.
+fn lines_hold_only_boxes(nodes: &crate::NodeTree, root: &crate::Node) -> bool {
+    #[derive(Default)]
+    struct Found {
+        /// A box on the line since the last `<br>`
+        on_line: bool,
+        /// A box on any line
+        anywhere: bool,
+    }
+
+    /// Returns `false` once text, or a line without a box, is found.
+    fn visit(nodes: &crate::NodeTree, node: &crate::Node, found: &mut Found) -> bool {
+        if node.before().is_some() || node.after().is_some() {
+            return false;
+        }
+        node.children.iter().all(|&child_id| {
+            let child = &nodes[child_id];
+            let element = match &child.data {
+                NodeData::Element(element) | NodeData::AnonymousBlock(element) => element,
+                NodeData::Text(_) => return child.is_collapsible_whitespace_node(),
+                NodeData::Comment { .. } | NodeData::Document(_) => return true,
+            };
+            let display = child.display_style().unwrap_or(Display::inline());
+            match (display.outside(), display.inside()) {
+                (DisplayOutside::None, DisplayInside::None) => true,
+                (DisplayOutside::None, DisplayInside::Contents) => visit(nodes, child, found),
+                (DisplayOutside::Inline, DisplayInside::Flow)
+                    if !is_inline_box_element(&element.name.local) =>
+                {
+                    if element.name.local == local_name!("br") {
+                        std::mem::take(&mut found.on_line)
+                    } else {
+                        visit(nodes, child, found)
+                    }
+                }
+                _ => {
+                    let out_of_flow = child.primary_styles().is_some_and(|style| {
+                        style.clone_position().is_absolutely_positioned()
+                            || (cfg!(feature = "floats") && style.clone_float().is_floating())
+                    });
+                    found.on_line |= !out_of_flow;
+                    found.anywhere |= !out_of_flow;
+                    true
+                }
+            }
+        })
+    }
+
+    let has_inside_marker = root
+        .element_data()
+        .and_then(|element| element.list_item_data.as_deref())
+        .is_some_and(|item| matches!(item.position, ListItemLayoutPosition::Inside));
+    let mut found = Found::default();
+    !has_inside_marker && visit(nodes, root, &mut found) && found.anywhere
+}
+
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
     layout_ctx: &mut LayoutContext<TextBrush>,
     font_ctx: &mut FontContext,
     inline_scratch: &mut InlineBuilderScratch,
     text_layout: &mut TextLayout,
+    quirks_mode: QuirksMode,
     scale: f32,
     inline_context_root_node_id: NodeId,
 ) {
@@ -143,13 +208,19 @@ pub(crate) fn build_inline_layout_into(
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
 
-    let parley_style = root_node_style
+    let ignore_line_height =
+        quirks_mode != QuirksMode::NoQuirks && lines_hold_only_boxes(nodes, root_node);
+
+    let mut parley_style = root_node_style
         .as_ref()
         .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
         .unwrap_or_else(|| parley::TextStyle {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
         });
+    if ignore_line_height {
+        parley_style.line_height = LineHeight::Absolute(0.0);
+    }
     let root_unrestricted = uses_unrestricted_line_break(&parley_style);
 
     // State only materialized when an inline formatting context mixes normal
@@ -222,6 +293,7 @@ pub(crate) fn build_inline_layout_into(
         &mut builder,
         boxes,
         &mut line_break_tracker,
+        ignore_line_height,
         nodes,
         root_node,
         false,
@@ -259,6 +331,7 @@ pub(crate) fn build_inline_layout_into(
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
         line_break_tracker: &mut LineBreakModeTracker,
+        ignore_line_height: bool,
         nodes: &crate::NodeTree,
         node: &crate::Node,
         use_layout_children: bool,
@@ -269,6 +342,7 @@ pub(crate) fn build_inline_layout_into(
                 builder,
                 boxes,
                 line_break_tracker,
+                ignore_line_height,
                 nodes,
                 before_id,
                 parent_unrestricted,
@@ -286,6 +360,7 @@ pub(crate) fn build_inline_layout_into(
                 builder,
                 boxes,
                 line_break_tracker,
+                ignore_line_height,
                 nodes,
                 child_id,
                 parent_unrestricted,
@@ -296,6 +371,7 @@ pub(crate) fn build_inline_layout_into(
                 builder,
                 boxes,
                 line_break_tracker,
+                ignore_line_height,
                 nodes,
                 after_id,
                 parent_unrestricted,
@@ -307,6 +383,7 @@ pub(crate) fn build_inline_layout_into(
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
         line_break_tracker: &mut LineBreakModeTracker,
+        ignore_line_height: bool,
         nodes: &crate::NodeTree,
         node_id: NodeId,
         parent_unrestricted: bool,
@@ -355,6 +432,7 @@ pub(crate) fn build_inline_layout_into(
                             builder,
                             boxes,
                             line_break_tracker,
+                            ignore_line_height,
                             nodes,
                             node,
                             true,
@@ -372,18 +450,22 @@ pub(crate) fn build_inline_layout_into(
                             || !node.children.is_empty()
                             || node.after().is_some()
                         {
-                            let style = style
+                            let mut style = style
                                 .map(|s| stylo_to_parley::style(node.id, s))
                                 .unwrap_or_else(|| parley::TextStyle {
                                     white_space_collapse: WhiteSpaceCollapse::Collapse,
                                     ..Default::default()
                                 });
+                            if ignore_line_height {
+                                style.line_height = LineHeight::Absolute(0.0);
+                            }
                             let span_unrestricted = uses_unrestricted_line_break(&style);
                             builder.push_span(style, text_transform);
                             build_inline_children(
                                 builder,
                                 boxes,
                                 line_break_tracker,
+                                ignore_line_height,
                                 nodes,
                                 node,
                                 true,

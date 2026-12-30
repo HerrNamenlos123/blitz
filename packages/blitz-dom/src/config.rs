@@ -78,7 +78,8 @@ pub struct DocumentConfig {
     /// The rendering mode the document is in. A document with no doctype, or with a doctype
     /// from before HTML 4, is a quirks-mode document, which browsers lay out by the rules of
     /// the quirks standard (<https://quirks.spec.whatwg.org/>) rather than by the CSS rules
-    /// alone. `None` means the document is in no-quirks mode.
+    /// alone. `None` takes the mode from the doctype the HTML parser finds, and no-quirks mode for a
+    /// document that is not parsed.
     pub quirks_mode: Option<QuirksMode>,
 }
 

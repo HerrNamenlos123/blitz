@@ -431,6 +431,7 @@ impl BaseDocument {
                         font_ctx_mut,
                         inline_scratch_mut,
                         &mut layout,
+                        self.quirks_mode,
                         self.viewport.scale(),
                         task.node_id,
                     );

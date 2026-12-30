@@ -1178,6 +1178,11 @@ impl DocumentMutator<'_> {
 }
 
 impl<'doc> DocumentMutator<'doc> {
+    /// Sets the rendering mode the parser found in the document's doctype.
+    pub fn set_parsed_quirks_mode(&mut self, quirks_mode: crate::QuirksMode) {
+        self.doc.set_parsed_quirks_mode(quirks_mode);
+    }
+
     pub fn flush(&mut self) {
         if self.recompute_is_animating {
             self.doc.has_canvas = self.doc.compute_has_canvas();
