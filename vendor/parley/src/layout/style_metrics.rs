@@ -96,6 +96,8 @@ pub(crate) struct StyleMetrics {
     pub(crate) parent: u16,
     /// The style's font size, against which `sub`/`super` of children are resolved.
     pub(crate) font_size: f32,
+    /// Id of the data of the first available font, and the font's index in it.
+    pub(crate) first_font: Option<(u64, u32)>,
 }
 
 /// Resolve the [`StyleMetrics`] of every style in `styles`, in table order.
@@ -116,7 +118,9 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
     let mut query = fcx.collection.query(&mut fcx.source_cache);
 
     for (index, style) in styles.iter().enumerate() {
-        let font_metrics = first_available_font(&mut query, rcx, style)
+        let font = first_available_font(&mut query, rcx, style);
+        let first_font = font.as_ref().map(|f| (f.font.data.id(), f.font.index));
+        let font_metrics = font
             .map(|font| {
                 let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
                 shaper.font_metrics(font.as_ref(), style.font_size, variations)
@@ -129,6 +133,7 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
 
         let mut metrics = StyleMetrics::from_font(&font_metrics, line_height, quantize);
         metrics.font_size = style.font_size;
+        metrics.first_font = first_font;
 
         if index == 0 {
             // The root span box (the strut).
@@ -247,6 +252,7 @@ impl StyleMetrics {
             aligned_subtree_root: 0,
             parent: 0,
             font_size: 0.,
+            first_font: None,
         }
     }
 }
@@ -265,6 +271,7 @@ pub(crate) fn shift_from_parent(
         AlignmentBaseline::Baseline => 0.,
         AlignmentBaseline::TextTop => parent.ascent - over,
         AlignmentBaseline::TextBottom => under - parent.descent,
+        AlignmentBaseline::MiddleOnBaseline => -(over - under) / 2.,
         AlignmentBaseline::Middle => parent.x_height / 2. - (over - under) / 2.,
     };
     let shift = match align.shift {

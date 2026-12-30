@@ -21,12 +21,29 @@ use style::values::generics::{NonNegative, length::Size};
 use style::values::specified::image::Image;
 use style::values::specified::url::SpecifiedUrl;
 use style::values::specified::{
-    BorderSideWidth, Color, ColorPropertyValue, LengthPercentage, Margin, NoCalcLength,
-    NoCalcPercentage, XLang,
+    AlignmentBaseline, BaselineShift, BaselineSource, BorderSideWidth, Color, ColorPropertyValue,
+    LengthPercentage, Margin, NoCalcLength, NoCalcPercentage, XLang,
 };
 
 use crate::node::{ElementData, Node};
 use crate::{matches_tag, nsname};
+
+/// The value `align=middle` on an image is stored as: its middle on the baseline, which no CSS
+/// keyword expresses. Stylo has a value of its own for it only in its Gecko build. `central` is
+/// behind a preference that is off outside of Gecko, so no style sheet can set it.
+pub(crate) const MIDDLE_ON_BASELINE: AlignmentBaseline = AlignmentBaseline::Central;
+
+/// The declarations of a `vertical-align` keyword: a shorthand in Stylo, so its three longhands (as
+/// `shorthands::vertical_align::parse_value` expands it).
+fn vertical_align(
+    (baseline, shift): (AlignmentBaseline, BaselineShift),
+) -> [PropertyDeclaration; 3] {
+    [
+        PropertyDeclaration::BaselineSource(BaselineSource::Auto),
+        PropertyDeclaration::AlignmentBaseline(baseline),
+        PropertyDeclaration::BaselineShift(shift),
+    ]
+}
 
 /// One declaration per listed longhand, each set to `value`.
 macro_rules! apply_to_all {
@@ -371,12 +388,42 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             }
         }
 
-        if *name == local_name!("align") {
+        // `align` on embedded content floats it or aligns it vertically.
+        // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
+        let is_aligned_box =
+            is_image_input || matches_tag!(tag, "iframe" | "embed" | "object" | "img");
+        if *name == local_name!("align") && is_aligned_box {
+            use style::values::generics::box_::BaselineShiftKeyword::{Bottom, Top};
+            use style::values::specified::Float;
+            let on_baseline = |baseline| (None, (baseline, BaselineShift::zero()));
+            let at_edge = |float, edge| {
+                (
+                    float,
+                    (AlignmentBaseline::Baseline, BaselineShift::Keyword(edge)),
+                )
+            };
+            let mapped = match value.to_ascii_lowercase().as_str() {
+                "left" => Some(at_edge(Some(Float::Left), Top)),
+                "right" => Some(at_edge(Some(Float::Right), Top)),
+                "top" => Some(at_edge(None, Top)),
+                "absbottom" => Some(at_edge(None, Bottom)),
+                "bottom" => Some(on_baseline(AlignmentBaseline::Baseline)),
+                "texttop" => Some(on_baseline(AlignmentBaseline::TextTop)),
+                "absmiddle" | "abscenter" => Some(on_baseline(AlignmentBaseline::Middle)),
+                "center" | "middle" => Some(on_baseline(MIDDLE_ON_BASELINE)),
+                _ => None,
+            };
+            if let Some((float, longhands)) = mapped {
+                hints.extend(float.map(PropertyDeclaration::Float));
+                hints.extend(vertical_align(longhands));
+            }
+        } else if *name == local_name!("align") {
             use style::values::specified::TextAlign;
-            let keyword = match value {
+            let keyword = match value.to_ascii_lowercase().as_str() {
                 "left" => Some(StyloTextAlign::MozLeft),
                 "right" => Some(StyloTextAlign::MozRight),
-                "center" => Some(StyloTextAlign::MozCenter),
+                "center" | "middle" => Some(StyloTextAlign::MozCenter),
+                "justify" => Some(StyloTextAlign::Justify),
                 _ => None,
             };
 
@@ -386,16 +433,13 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
         }
 
         // `valign` on HTML table row groups, rows and cells maps to
-        // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
-        // is a shorthand in Stylo, so push the three longhands each keyword
-        // expands to (as `shorthands::vertical_align::parse_value` does).
+        // `vertical-align`, matched ASCII case-insensitively.
         // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
         if *name == local_name!("valign")
             && elem.name.ns == ns!(html)
             && matches_tag!(tag, "thead" | "tbody" | "tfoot" | "tr" | "td" | "th")
         {
             use style::values::generics::box_::BaselineShiftKeyword;
-            use style::values::specified::{AlignmentBaseline, BaselineShift, BaselineSource};
             let longhands = if value.eq_ignore_ascii_case("top") {
                 Some((
                     AlignmentBaseline::Baseline,
@@ -414,10 +458,8 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
                 None
             };
 
-            if let Some((alignment_baseline, baseline_shift)) = longhands {
-                hints.push(PropertyDeclaration::BaselineSource(BaselineSource::Auto));
-                hints.push(PropertyDeclaration::AlignmentBaseline(alignment_baseline));
-                hints.push(PropertyDeclaration::BaselineShift(baseline_shift));
+            if let Some(longhands) = longhands {
+                hints.extend(vertical_align(longhands));
             }
         }
 
@@ -655,6 +697,18 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             && let Some(color) = parse_color_attr(value)
         {
             hints.push(PropertyDeclaration::BackgroundColor(color));
+        }
+
+        // `bordercolor` on a table also makes its border and those of its cells solid, which the
+        // rules in `default.css` do.
+        if &**name == "bordercolor"
+            && elem.name.ns == ns!(html)
+            && matches_tag!(tag, "table")
+            && let Some(color) = parse_color_attr(value)
+        {
+            hints.extend(apply_to_all!(color.clone() =>
+                BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor,
+            ));
         }
 
         // `background` on `body` and table elements maps to `background-image`. The hints do

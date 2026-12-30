@@ -49,6 +49,18 @@ pub enum AppendTextErr {
     NotTextNode,
 }
 
+/// Whether a `<source>` with this attribute can choose another image for its `<picture>`
+fn is_picture_source_attr(tag: &LocalName, attr: &LocalName) -> bool {
+    *tag == local_name!("source")
+        && [
+            local_name!("srcset"),
+            local_name!("sizes"),
+            local_name!("media"),
+            local_name!("type"),
+        ]
+        .contains(attr)
+}
+
 /// Operations that happen almost immediately, but are deferred within a
 /// function for borrow-checker reasons.
 enum SpecialOp {
@@ -456,6 +468,8 @@ impl DocumentMutator<'_> {
         if (tag, attr) == tag_and_attr!("input", "checked") {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("img", "srcset")
+            || (tag, attr) == tag_and_attr!("img", "sizes")
             || (cfg!(feature = "svg")
                 && matches!(
                     element.name.expanded(),
@@ -464,6 +478,8 @@ impl DocumentMutator<'_> {
                 && *attr == local_name!("href"))
         {
             self.load_image(node_id);
+        } else if is_picture_source_attr(tag, attr) {
+            self.load_images_of_source(node_id);
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.load_custom_paint_src(node_id);
         } else if (tag, attr) == tag_and_attr!("link", "href")
@@ -598,9 +614,15 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
-        } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
-            self.doc.remove_pending_image_waiter(node_id);
-            self.doc.nodes[node_id].clear_image_data();
+        } else if ((tag, attr) == tag_and_attr!("img", "src")
+            || (tag, attr) == tag_and_attr!("img", "srcset")
+            || (tag, attr) == tag_and_attr!("img", "sizes"))
+            && node_is_in_document
+        {
+            // The remaining attributes can still name an image
+            self.load_image(node_id);
+        } else if is_picture_source_attr(tag, attr) && node_is_in_document {
+            self.load_images_of_source(node_id);
         }
         if selection_changed {
             self.doc
@@ -1278,6 +1300,14 @@ impl<'doc> DocumentMutator<'doc> {
                 _ if has_custom_widget => {}
                 "link" => self.eager_op_queue.push(SpecialOp::LoadStylesheet(node_id)),
                 "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
+                // An `<img>` added together with its `<source>` elements is not in the document
+                // yet, and loads its image once
+                "source" => {
+                    let images = doc.images_of_source(node_id);
+                    self.eager_op_queue
+                        .extend(images.into_iter().map(SpecialOp::LoadImage));
+                    return;
+                }
                 "image" | "feImage" if cfg!(feature = "svg") && element.name.ns == ns!(svg) => {
                     self.eager_op_queue.push(SpecialOp::LoadImage(node_id))
                 }
@@ -1342,6 +1372,12 @@ impl<'doc> DocumentMutator<'doc> {
             let NodeData::Element(ref mut element) = node.data else {
                 return;
             };
+            if element.name.local == local_name!("source") {
+                let images = doc.images_of_source(node_id);
+                self.eager_op_queue
+                    .extend(images.into_iter().map(SpecialOp::LoadImage));
+                return;
+            }
 
             match &element.special_data {
                 SpecialElementData::SubDocument(_) => {
@@ -1485,19 +1521,37 @@ impl<'doc> DocumentMutator<'doc> {
     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
     /// which usvg reads from the image cache when parsing the `<svg>`.
     fn load_image(&mut self, target_id: NodeId) {
+        let source = self.doc.update_image_source(target_id);
+        self.load_image_source(target_id, source.as_ref().map(|source| source.url.as_str()));
+    }
+
+    /// Choose the images again that a `<source>` in a `<picture>` can change
+    fn load_images_of_source(&mut self, source_id: NodeId) {
+        for img_id in self.doc.images_of_source(source_id) {
+            self.load_image(img_id);
+        }
+    }
+
+    /// Load the image at `url`, which is written as in the attribute it comes from
+    pub(crate) fn load_image_source(&mut self, target_id: NodeId, url: Option<&str>) {
         self.doc.remove_pending_image_waiter(target_id);
 
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
+        // Custom widgets replace the element's built-in tag-specific behaviour
+        #[cfg(feature = "custom-widget")]
+        if element.custom_widget_data().is_some() {
+            return;
+        }
         let is_html_img = element.is_html_img();
-        let raw_src = element.image_source_attr();
-        let has_src = raw_src.is_some();
-        let Some(src) = raw_src
-            .filter(|src| !src.is_empty())
-            .and_then(|src| self.doc.resolve_url(src))
+        let has_src =
+            element.image_source_attr().is_some() || self.doc.has_responsive_image(target_id);
+        let Some(src) = url
+            .filter(|url| !url.is_empty())
+            .and_then(|url| self.doc.resolve_url(url))
         else {
-            if is_html_img {
+            if is_html_img && !self.doc.keeps_image_on_failure(target_id) {
                 self.doc.nodes[target_id].clear_image_data();
                 if has_src {
                     let timestamp = self.doc.frame_time();
@@ -1520,6 +1574,7 @@ impl<'doc> DocumentMutator<'doc> {
                 SpecialElementData::Image(Box::new(cached_image.clone()));
             node.clear_layout_cache();
             node.insert_damage(ALL_DAMAGE);
+            self.doc.responsive_image_loaded(target_id);
             if is_html_img {
                 let timestamp = self.doc.frame_time();
                 self.doc.queue_ua_event(

@@ -314,6 +314,7 @@ wgpu_context = { workspace = true }
 
 [patch.crates-io]
 glifo = { path = "./vendor/glifo" }
+fontique = { path = "./vendor/fontique" }
 
 # [patch.crates-io]
 # anyrender = { path = "../anyrender/crates/anyrender" }

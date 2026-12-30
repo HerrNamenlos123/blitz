@@ -6,6 +6,7 @@ use crate::layout::cluster::Cluster;
 use crate::layout::data::{LineItemData, RunData};
 use crate::layout::layout::Layout;
 use crate::layout::spacing::{Gaps, RunGaps};
+use crate::layout::span_edges::is_tab;
 use crate::style::Brush;
 
 use core::ops::Range;
@@ -262,6 +263,7 @@ impl<'a, B: Brush> Run<'a, B> {
             self.line_slice().narrow(shaped_clusters),
             self.is_rtl(),
             gaps,
+            self.data.tabs.map(|tabs| tabs.glyph),
         )
     }
 }
@@ -291,10 +293,19 @@ pub(crate) struct Glyphs<'a> {
     shift: f32,
     /// The current shaped cluster's [`Gaps::after`].
     after: f32,
+    /// The glyph to draw for tabs.
+    tab_glyph: Option<u32>,
+    /// Whether the current shaped cluster is a tab.
+    in_tab: bool,
 }
 
 impl<'a> Glyphs<'a> {
-    fn new(slice: ShapedSlice<'a>, is_rtl: bool, gaps: Option<&'a [Gaps]>) -> Self {
+    fn new(
+        slice: ShapedSlice<'a>,
+        is_rtl: bool,
+        gaps: Option<&'a [Gaps]>,
+        tab_glyph: Option<u32>,
+    ) -> Self {
         Self {
             remaining: slice.shaped_clusters_range(),
             slice,
@@ -303,6 +314,8 @@ impl<'a> Glyphs<'a> {
             glyphs: ShapedClusterGlyphs::empty(),
             shift: 0.,
             after: 0.,
+            tab_glyph,
+            in_tab: false,
         }
     }
 }
@@ -323,6 +336,11 @@ impl Iterator for Glyphs<'_> {
                         glyph.advance += self.after;
                     }
                 }
+                if let Some(tab_glyph) = self.tab_glyph
+                    && self.in_tab
+                {
+                    glyph.id = tab_glyph;
+                }
                 return Some(glyph);
             }
 
@@ -332,6 +350,10 @@ impl Iterator for Glyphs<'_> {
                 self.remaining.next()
             }?;
             self.glyphs = self.slice.shaped_cluster_glyphs(cluster);
+            if self.tab_glyph.is_some() {
+                let index = (cluster - self.slice.shaped_clusters_range().start) as usize;
+                self.in_tab = is_tab(&self.slice.shaped_clusters()[index]);
+            }
             if let Some(cluster_gaps) = self.gaps {
                 // TODO: if `self.shift` is non-zero at this point, then there was a shaped cluster without glyphs,
                 // and glyph rendering would fall out of sync with layout.

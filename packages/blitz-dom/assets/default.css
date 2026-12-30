@@ -69,6 +69,12 @@ input[type="hidden" i] {
     display: none !important;
 }
 
+input[type="image" i] {
+    border: none;
+    padding: 0;
+    background: none;
+}
+
 input[type="checkbox"] {
     width: 14px;
     height: 14px;
@@ -518,6 +524,21 @@ table[border]:where(:not([border="0"]))>td,
 table[border]:where(:not([border="0"]))>th {
     border-width: thin;
     border-style: inset;
+}
+
+/* 'bordercolor' makes the borders of a table and its cells solid and gives them its color */
+table[border][bordercolor]:where(:not([border="0"])) {
+    border-style: solid;
+}
+
+table[border][bordercolor]:where(:not([border="0"]))>*>tr>td,
+table[border][bordercolor]:where(:not([border="0"]))>*>tr>th,
+table[border][bordercolor]:where(:not([border="0"]))>*>td,
+table[border][bordercolor]:where(:not([border="0"]))>*>th,
+table[border][bordercolor]:where(:not([border="0"]))>td,
+table[border][bordercolor]:where(:not([border="0"]))>th {
+    border-style: solid;
+    border-color: inherit;
 }
 
 /* collapse only if rules are really specified */

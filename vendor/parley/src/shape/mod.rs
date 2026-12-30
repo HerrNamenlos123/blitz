@@ -372,7 +372,12 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
                     && charmap
                         .get_or_insert_with(|| font.charmap())
                         .as_ref()
-                        .and_then(|charmap| charmap.map(ch))
+                        // The shaper draws a non-breaking hyphen as a hyphen if the font has no
+                        // glyph of its own for it
+                        .and_then(|charmap| {
+                            let hyphen = || (ch == '\u{2011}').then(|| charmap.map('\u{2010}'));
+                            charmap.map(ch).or_else(|| hyphen().flatten())
+                        })
                         // Any non-zero value indicates the existence of a glyph.
                         .is_some_and(|g| g != 0)
             });

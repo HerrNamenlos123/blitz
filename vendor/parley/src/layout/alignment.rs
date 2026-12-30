@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use super::BreakReason;
-use super::spacing::{EffectiveSpacing, push_cluster_gaps};
-use crate::data::LayoutData;
+use super::spacing::{EffectiveSpacing, Gaps, push_cluster_gaps};
+use super::span_edges::is_tab;
+use crate::layout::{LayoutData, LineItemData};
 use crate::style::Brush;
 
 /// Alignment of a layout.
@@ -148,11 +149,14 @@ pub(crate) fn align<B: Brush>(layout: &mut LayoutData<B>) {
         if !line.has_spacing && line.justification.amount_per_opportunity == 0. {
             continue;
         }
+        // From the start edge of the block, for tab stops
+        let mut x = line.metrics.indent;
         for item_idx in line.item_range {
             let item = &layout.line_items[item_idx];
+            let has_extra_space = layout.has_extra_space();
             let spacing =
                 EffectiveSpacing::new(layout.runs[item.index].spacing, line.justification);
-            let gaps_start = (!spacing.is_zero()).then(|| {
+            let gaps_start = (!spacing.is_zero() || has_extra_space).then(|| {
                 let gaps_start = cluster_gaps.len() as u32;
                 push_cluster_gaps(
                     &mut cluster_gaps,
@@ -161,10 +165,42 @@ pub(crate) fn align<B: Brush>(layout: &mut LayoutData<B>) {
                     item.is_rtl(),
                     item.split_off_by_l1,
                 );
+                if has_extra_space {
+                    let gaps = &mut cluster_gaps[gaps_start as usize..];
+                    push_extra_space(layout, item, gaps, &mut x);
+                }
                 gaps_start
             });
             layout.line_items[item_idx].gaps_start = gaps_start;
         }
     }
     layout.cluster_gaps = cluster_gaps;
+}
+
+/// Adds the span edges and the space of tabs in `item` to its `gaps`. `x` is where the item starts
+/// and is moved to its end.
+fn push_extra_space<B: Brush>(
+    layout: &LayoutData<B>,
+    item: &LineItemData,
+    gaps: &mut [Gaps],
+    x: &mut f32,
+) {
+    for (cluster, gaps) in item.slice(layout).shaped_clusters().iter().zip(gaps) {
+        let (start, end) = layout.edges_of(cluster.chars_range().into());
+        gaps.after += layout.runs[item.index].rounding(cluster);
+        if let Some(tabs) = layout.runs[item.index].tabs
+            && is_tab(cluster)
+        {
+            gaps.before = 0.;
+            gaps.after = tabs.advance(*x + start, &layout.tab_sizes) - cluster.advance;
+        }
+        let (left, right) = if item.is_rtl() {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        gaps.before += left;
+        gaps.after += right;
+        *x += cluster.advance + gaps.total();
+    }
 }

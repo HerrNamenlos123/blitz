@@ -281,15 +281,25 @@ fn decoration_size(
     css_font_size: f64,
     scale: f64,
 ) -> f32 {
-    (match thickness {
+    unrounded_decoration_size(thickness, metric_size, css_font_size, scale)
+        .floor()
+        .max(1.0) as f32
+}
+
+/// [`decoration_size`] before it is floored.
+fn unrounded_decoration_size(
+    thickness: &TextDecorationLength,
+    metric_size: f32,
+    css_font_size: f64,
+    scale: f64,
+) -> f64 {
+    match thickness {
         GenericTextDecorationLength::LengthPercentage(lp) => {
             lp.resolve(Length::new(css_font_size as f32)).px() as f64 * scale
         }
         GenericTextDecorationLength::FromFont => metric_size as f64,
         GenericTextDecorationLength::Auto => (css_font_size / 10.0).max(1.0) * scale,
-    })
-    .floor()
-    .max(1.0) as f32
+    }
 }
 
 /// Draws a single decoration line of the given `text-decoration-style` spanning
@@ -547,9 +557,8 @@ pub(crate) fn flush_line_decorations(
                 scale,
             );
 
-            // `text-underline-offset` moves the underline away from the text. `auto` keeps
-            // the font's suggested position; otherwise it resolves against the font size
-            // (percentages relative to 1em).
+            // `text-underline-offset` moves the underline away from the text. It resolves
+            // against the font size (percentages relative to 1em).
             let extra_underline_offset = deco
                 .underline_offset
                 .as_ref()
@@ -557,17 +566,25 @@ pub(crate) fn flush_line_decorations(
                 .unwrap_or(0.0);
 
             // `text-underline-position: under` places the underline below the glyph box
-            // (below descenders) rather than at the font's suggested position near the
-            // alphabetic baseline. We anchor the top of the line at the descent so it clears
+            // (below descenders) rather than near the alphabetic baseline. We anchor the top of the line at the descent so it clears
             // descending glyphs like "gqy".
             // An explicit offset under `auto` is taken from the alphabetic
             // baseline, as CSS and Chrome have it, not from the auto gap.
             let base_offset = if deco.underline_under {
                 -geom.descent
-            } else if deco.underline_offset.is_some() && !deco.underline_from_font {
+            } else if deco.underline_from_font {
+                geom.underline_offset
+            } else if deco.underline_offset.is_some() {
                 0.0
             } else {
-                geom.underline_offset
+                // Like Chrome, whatever position the font suggests: fonts disagree a lot
+                let thickness = unrounded_decoration_size(
+                    &deco.thickness,
+                    geom.underline_size,
+                    geom.css_font_size,
+                    scale,
+                );
+                -(thickness / 2.0).ceil().max(1.0) as f32
             };
             let offset = base_offset - extra_underline_offset as f32;
 

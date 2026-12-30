@@ -9,6 +9,7 @@ mod line;
 mod line_break;
 mod run;
 mod spacing;
+mod span_edges;
 pub(crate) mod style_metrics;
 mod whitespace;
 
@@ -32,6 +33,7 @@ pub use line_break::{
     BreakLines, BreakerState, FloatedBoxData, LineBreakData, MaxHeightBreakData, YieldData,
 };
 pub use run::Run;
+pub use span_edges::{EdgedSpan, SpanEdges, TabSize};
 
 pub(crate) use data::{LayoutData, LineData, LineItemData};
 pub(crate) use spacing::Spacing;

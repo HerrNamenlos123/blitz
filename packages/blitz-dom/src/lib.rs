@@ -58,6 +58,7 @@ pub mod quirks;
 mod resolve;
 /// Computation of resolved CSS property values (`getComputedStyle()`)
 mod resolved_style;
+mod responsive_images;
 /// Scrolling of nodes and the viewport, and scroll animations.
 mod scrolling;
 mod selection;
@@ -88,6 +89,7 @@ pub mod util;
 mod accessibility;
 
 pub use crate::layout::LayoutPassState;
+pub use crate::layout::inline::InlineSpanFragment;
 pub use crate::layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_child_position};
 pub use crate::layout::replaced::IntrinsicSizes;
 pub use crate::layout::table::{

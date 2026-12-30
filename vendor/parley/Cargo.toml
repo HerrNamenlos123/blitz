@@ -51,6 +51,7 @@ libm = [
     "fontique/libm",
     "parley_engine/libm",
     "peniko/libm",
+    "skrifa/libm",
     "dep:core_maths",
 ]
 std = [
@@ -58,6 +59,7 @@ std = [
     "parley_engine/std",
     "peniko/std",
     "parlance/std",
+    "skrifa/std",
 ]
 system = [
     "std",
@@ -94,6 +96,10 @@ default-features = false
 
 [dependencies.parley_engine]
 version = "0.14.0"
+default-features = false
+
+[dependencies.skrifa]
+version = "0.50.0"
 default-features = false
 
 [dependencies.smallvec]

@@ -46,3 +46,20 @@ fn bevelled_border_without_a_color_is_light_grey() {
     assert_eq!(div("border:4px inset red")[1], [255, 0, 0]);
     assert_eq!(div("border:4px solid;color:red"), [[255, 0, 0]; 2]);
 }
+
+#[test]
+fn bevel_shades_depend_on_the_colour_and_the_element() {
+    let table = |color: &str| {
+        edges(&format!(
+            r#"<table border=4 cellspacing=0 cellpadding=0 width=40 height=20 style="color:{color}"><tr><td></table>"#
+        ))
+    };
+    // A table shades its text colour, and lightens both sides of one close to black.
+    let [top, bottom] = table("#000");
+    assert!(top[0] > bottom[0] && bottom[0] > 0, "{top:?} {bottom:?}");
+    let [top, bottom] = table("#00f");
+    assert!(
+        top[2] == 255 && bottom[2] < 255 && bottom[0] == 0,
+        "{top:?} {bottom:?}"
+    );
+}

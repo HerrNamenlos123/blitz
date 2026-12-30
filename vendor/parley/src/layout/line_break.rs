@@ -1528,6 +1528,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             let characters = self.layout.data.shaped_text.characters();
             let run_spacing = run.data.spacing;
             let is_spaced = !run_spacing.is_zero();
+            let run_tabs = run.data.tabs;
             let first = self.state.cluster_idx;
             let clusters = slice.shaped_clusters_in(first..slice.shaped_clusters_range().end);
             // We treat the first shaped cluster of the line as an atom for layout purposes, even if
@@ -1536,7 +1537,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             let mut max_height_exceeded = false;
             for (cluster_idx, cluster) in (first..).zip(clusters) {
                 is_atom_start |= cluster.is_grapheme_start();
-                let mut advance = cluster.advance;
+                let mut advance = cluster.advance + run.data.rounding(cluster);
+                let (start_edge, end_edge) =
+                    self.layout.data.edges_of(cluster.chars_range().into());
+                let edges = start_edge + end_edge;
                 // Whether this cluster starts an atom that is a justification opportunity.
                 let mut is_separator = false;
 
@@ -1590,7 +1594,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     }
 
                     // The atom's spacing is added along with its first cluster.
-                    if is_spaced {
+                    if let Some(tabs) = run_tabs
+                        && whitespace == Whitespace::Tab
+                    {
+                        let x = line_indent + self.state.line.x + start_edge;
+                        advance = tabs.advance(x, &self.layout.data.tab_sizes);
+                    } else if is_spaced {
                         advance += run_spacing
                             .gaps(whitespace, cluster.is_default_ignorable())
                             .total();
@@ -1605,6 +1614,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     // (SPACE + U+0301, say).
                     self.state.mark_line_break_opportunity();
                 }
+
+                advance += edges;
 
                 if cluster.has_internal_soft_wrap_opportunity() {
                     self.state.mark_break_opportunity_inside_shaped_cluster(
@@ -1661,8 +1672,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
 
                     // Case: the shaped cluster is whitespace that hangs.
                     //
-                    // We append it to the line, with the whitespace hanging past the end.
-                    if hangs(slice.characters_in(cluster.chars_range()), styles) {
+                    // We append it to the line, with the whitespace hanging past the end. The edge of
+                    // a span ending with it doesn't hang.
+                    if (edges == 0. || self.state.line.x + edges <= fit_max_advance)
+                        && hangs(slice.characters_in(cluster.chars_range()), styles)
+                    {
                         if max_height_exceeded {
                             return self.max_height_break_data(line_height);
                         }
@@ -1771,6 +1785,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             let run = Run::new(self.layout, 0, 0, self.state.run_idx, None);
             let mut slice = run.line_slice();
             let spacing = run.data.spacing;
+            let run_tabs = run.data.tabs;
 
             // Like in `break_next`, we first walk the line's reshaped start.
             let in_reshaped_start = self.state.line.in_reshaped_start;
@@ -1802,12 +1817,19 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 let whitespace = cluster.whitespace();
                 let is_atom_start = cluster_idx == first || cluster.is_grapheme_start();
                 // For measuring purposes, the atom's spacing is added at its first cluster.
-                let mut advance = cluster.advance;
-                if is_atom_start {
+                let mut advance = cluster.advance + run.data.rounding(cluster);
+                let (start_edge, end_edge) = self.layout.data.edges_of(chars.clone().into());
+                if let Some(tabs) = run_tabs
+                    && whitespace == Whitespace::Tab
+                {
+                    let x = line_indent + self.state.line.x + start_edge;
+                    advance = tabs.advance(x, &self.layout.data.tab_sizes);
+                } else if is_atom_start {
                     advance += spacing
                         .gaps(whitespace, cluster.is_default_ignorable())
                         .total();
                 }
+                advance += start_edge + end_edge;
                 // Note the line may end inside a shaped cluster (e.g., inside a ligature). The line
                 // then gets reshaped.
                 self.state.append_shaped_cluster_to_line(
@@ -2119,7 +2141,7 @@ fn commit_line<B: Brush>(
     // Mark line as needing bidi re-ordering if it contains any runs with non-zero bidi level
     // (zero is the default level, so this is equivalent to marking lines that have multiple levels)
     let mut needs_reorder = false;
-    let mut has_spacing = false;
+    let mut has_spacing = layout.data.has_extra_space();
     for run_idx in state.items {
         let shaped_run = &shaped_text.runs()[run_idx];
 

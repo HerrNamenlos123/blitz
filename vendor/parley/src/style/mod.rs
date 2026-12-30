@@ -146,6 +146,9 @@ pub enum AlignmentBaseline {
     /// Align the vertical midpoint of the box with the parent span's baseline plus half the
     /// x-height of the parent.
     Middle,
+    /// Align the vertical midpoint of the box with the parent span's baseline, as HTML's
+    /// `align=middle` on images does. No CSS keyword maps to it.
+    MiddleOnBaseline,
 }
 
 /// A shift applied to a span (or [`InlineBox`]) after [`AlignmentBaseline`] alignment. Mirrors

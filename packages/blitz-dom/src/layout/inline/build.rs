@@ -22,6 +22,8 @@ use stylo_taffy::CopyStyleGetters;
 
 use crate::{
     NodeData, QuirksMode,
+    layout::inline::BoxedSpan,
+    layout::inline::spans::has_box_sides,
     layout::list::BULLET_FONT_FAMILY,
     layout::quirks::border_width,
     layout::replaced::is_inline_box_element,
@@ -215,6 +217,13 @@ pub(crate) fn build_inline_layout_into(
             // path already asks for it; without the same span here a marker like
             // disclosure-closed (U+25B8) falls back to the element's own font and
             // renders as a missing glyph.
+            Marker::Char(char @ ('•' | '◦' | '▪')) => line_break_tracker.push_generated_text(
+                // Every text font has these, and one with other metrics could make the line taller.
+                &mut builder,
+                inline_context_root_node_id,
+                &format!("{char} "),
+                root_unrestricted,
+            ),
             Marker::Char(char) => {
                 builder.push_modified_span(
                     [parley::StyleProperty::FontFamily(BULLET_FONT_FAMILY.into())],
@@ -240,10 +249,13 @@ pub(crate) fn build_inline_layout_into(
     builder.push_word_boundary();
     let boxes = &mut text_layout.boxes;
     boxes.clear();
+    let boxed_spans = &mut text_layout.boxed_spans;
+    boxed_spans.clear();
 
     build_inline_children(
         &mut builder,
         boxes,
+        boxed_spans,
         &mut line_break_tracker,
         nodes,
         root_node,
@@ -274,8 +286,17 @@ pub(crate) fn build_inline_layout_into(
     }
 
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    text_layout.layout.round_fallback_advances();
     text_layout.text = text;
     text_layout.offset_map = offset_map;
+    for span in &mut text_layout.boxed_spans {
+        // A space before the element was only added with the content after it
+        let next = text_layout.text[span.text_index..].chars().next();
+        if span.after_space && next.is_some_and(|c| matches!(c, ' ' | '\u{3000}')) {
+            span.text_index += next.map_or(0, char::len_utf8);
+        }
+    }
 
     if quirks_mode != QuirksMode::NoQuirks {
         text_layout.layout.set_line_height_quirk(|brush| {
@@ -289,6 +310,7 @@ pub(crate) fn build_inline_layout_into(
     fn build_inline_children(
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
+        boxed_spans: &mut Vec<BoxedSpan>,
         line_break_tracker: &mut LineBreakModeTracker,
         nodes: &crate::NodeTree,
         node: &crate::Node,
@@ -299,6 +321,7 @@ pub(crate) fn build_inline_layout_into(
             build_inline_layout_recursive(
                 builder,
                 boxes,
+                boxed_spans,
                 line_break_tracker,
                 nodes,
                 before_id,
@@ -316,6 +339,7 @@ pub(crate) fn build_inline_layout_into(
             build_inline_layout_recursive(
                 builder,
                 boxes,
+                boxed_spans,
                 line_break_tracker,
                 nodes,
                 child_id,
@@ -326,6 +350,7 @@ pub(crate) fn build_inline_layout_into(
             build_inline_layout_recursive(
                 builder,
                 boxes,
+                boxed_spans,
                 line_break_tracker,
                 nodes,
                 after_id,
@@ -337,6 +362,7 @@ pub(crate) fn build_inline_layout_into(
     fn build_inline_layout_recursive(
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
+        boxed_spans: &mut Vec<BoxedSpan>,
         line_break_tracker: &mut LineBreakModeTracker,
         nodes: &crate::NodeTree,
         node_id: NodeId,
@@ -385,6 +411,7 @@ pub(crate) fn build_inline_layout_into(
                         build_inline_children(
                             builder,
                             boxes,
+                            boxed_spans,
                             line_break_tracker,
                             nodes,
                             node,
@@ -399,7 +426,21 @@ pub(crate) fn build_inline_layout_into(
                         if *tag_name == local_name!("br") {
                             // TODO: update span id for br spans
                             builder.push_line_break(node_id.as_u64());
-                        } else if node.before().is_some()
+                            return;
+                        }
+
+                        let is_boxed = style.is_some_and(|s| has_box_sides(s));
+                        if is_boxed {
+                            // Text in the box isn't kerned against the text outside
+                            builder.push_shaping_split();
+                            let text = builder.text();
+                            boxed_spans.push(BoxedSpan {
+                                node_id,
+                                text_index: text.len(),
+                                after_space: builder.has_pending_whitespace(),
+                            });
+                        }
+                        if node.before().is_some()
                             || !node.children.is_empty()
                             || node.after().is_some()
                         {
@@ -414,6 +455,7 @@ pub(crate) fn build_inline_layout_into(
                             build_inline_children(
                                 builder,
                                 boxes,
+                                boxed_spans,
                                 line_break_tracker,
                                 nodes,
                                 node,
@@ -421,6 +463,9 @@ pub(crate) fn build_inline_layout_into(
                                 span_unrestricted,
                             );
                             builder.pop_span();
+                        }
+                        if is_boxed {
+                            builder.push_shaping_split();
                         }
                     }
                     (_, _) => {

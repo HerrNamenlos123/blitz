@@ -1,6 +1,7 @@
 use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::node::SpecialElementData;
+use blitz_dom::{local_name, ns};
 use kurbo::{BezPath, Cap, Circle, Insets, Join, PathEl, Point, Rect, Shape as _, Stroke, Vec2};
 use peniko::{Color, Fill};
 use smallvec::SmallVec;
@@ -43,7 +44,8 @@ fn lighten(color: Color) -> Color {
 }
 
 /// The base colour of a bevelled border without a colour of its own. Chrome shades this light grey
-/// rather than the text colour, which is what makes an `<hr>` a light grey line.
+/// rather than the text colour, which is what makes an `<hr>` a light grey line. The borders of
+/// tables and their cells do take the text colour.
 const BEVEL_BASE_COLOR: Color = Color::from_rgb8(238, 238, 238);
 
 /// Whether the border style is drawn as a bevel, with lighter and darker edges.
@@ -56,38 +58,24 @@ fn is_beveled(style: BorderStyle) -> bool {
 
 /// The colour of a single edge of an `inset`/`outset` border.
 ///
-/// An `outset` border is raised: the top/left edges use the "lighter" shade and
-/// the bottom/right edges the "darker" shade (`inset` is the reverse). The exact
-/// shading matches Chrome's `CalculateInsetOutsetColor`:
-///
-/// * The darker edge is always darkened.
-/// * The lighter edge keeps the base colour unchanged, *except* for colours dark
-///   enough that the darkened edge wouldn't have enough contrast against the base
-///   colour, which are lightened instead so the bevel stays visible.
+/// An `outset` border is raised: the top/left edges use the lighter shade and the bottom/right
+/// edges the darker one (`inset` is the reverse). Chrome keeps both shades apart from the
+/// background: a colour close to white isn't lightened, and one close to black is lightened for
+/// both. The limits are measured from Chrome 143.
 fn beveled_edge_color(color: Color, edge: Edge, inset: bool) -> Color {
-    let top_or_left = matches!(edge, Edge::Top | Edge::Left);
-    let should_darken = top_or_left == inset;
+    const CLOSE_TO_BLACK: f32 = 1.295;
+    const CLOSE_TO_WHITE: f32 = 1.19;
 
-    let dark_color = darken(color);
-    if should_darken {
-        return dark_color;
-    }
-
-    // Lighter edge. Chrome uses the base colour as-is unless the colour is dark
-    // enough that the darkened edge lacks contrast against it. The red/green
-    // shortcut mirrors Chrome: for those colours the contrast is always
-    // sufficient, so the base colour is used without a contrast check.
-    let [r, g, _, _] = color.components;
-    if r >= 150.0 / 255.0 || g >= 92.0 / 255.0 {
-        return color;
-    }
-
-    // Lighten only when the darkened edge would be too low-contrast to read.
-    const MIN_CONTRAST_RATIO: f32 = 1.75;
-    if contrast_ratio(color, dark_color) < MIN_CONTRAST_RATIO {
-        lighten(color)
-    } else {
+    let is_dark_edge = matches!(edge, Edge::Top | Edge::Left) == inset;
+    if contrast_ratio(color, Color::BLACK) < CLOSE_TO_BLACK {
+        let shade = lighten(color);
+        if is_dark_edge { shade } else { lighten(shade) }
+    } else if is_dark_edge {
+        darken(color)
+    } else if contrast_ratio(color, Color::WHITE) < CLOSE_TO_WHITE {
         color
+    } else {
+        lighten(color)
     }
 }
 
@@ -169,9 +157,14 @@ impl ElementCx<'_, '_> {
     pub(crate) fn draw_border(&self, scene: &mut impl PaintScene) {
         let border = self.style.get_border();
         let current_color = self.style.clone_color();
+        let is_table_part = self.element.name.ns == ns!(html)
+            && matches!(
+                self.element.name.local,
+                local_name!("table") | local_name!("td") | local_name!("th")
+            );
         let side = |style: BorderStyle, color: &StyloColor| BorderSide {
             style,
-            color: if is_beveled(style) && color.is_currentcolor() {
+            color: if is_beveled(style) && color.is_currentcolor() && !is_table_part {
                 BEVEL_BASE_COLOR
             } else {
                 color.resolve_to_absolute(&current_color).as_srgb_color()

@@ -649,6 +649,10 @@ impl LayoutPassState<'_> {
             indent_options,
         );
 
+        // The same goes for percentages in the spacing of inline elements.
+        let painted_spacing_width = inline_layout.spacing_width;
+        inline_layout.set_inline_spacing(&self.nodes, 0.0);
+
         let pbw = container_pb.horizontal_components().sum();
         let width = known_dimensions
             .width
@@ -782,6 +786,9 @@ impl LayoutPassState<'_> {
         // block_ctx.apply_content_box_inset([container_pb.left, container_pb.right]);
 
         if horizontal_measure {
+            if needs_restore {
+                inline_layout.set_inline_spacing(&self.nodes, painted_spacing_width);
+            }
             // Restore the pre-measure inline-box metrics and put the layout back
             for (index, saved) in saved_inline_boxes.into_iter().enumerate() {
                 inline_layout.layout.edit_inline_box(index, |ibox| {
@@ -819,6 +826,7 @@ impl LayoutPassState<'_> {
         inline_layout
             .layout
             .set_text_indent(resolved_text_indent * scale, indent_options);
+        inline_layout.set_inline_spacing(&self.nodes, width.max(0.0));
 
         // Content sized to fit exactly (e.g. shrink-to-fit) can end up a few ulps wider than
         // `width`: the width goes through round trips in CSS px, and the line breaker sums

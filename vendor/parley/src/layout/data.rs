@@ -4,6 +4,7 @@
 use crate::FloatedBox;
 use crate::inline_box::LayoutInlineBox;
 use crate::layout::spacing::{Gaps, Justification, Spacing};
+use crate::layout::span_edges::{CharEdges, EdgedSpan, RunTabs, TabSize, is_tab};
 use crate::layout::style_metrics::{BoxMetrics, StyleMetrics, inline_box_placement};
 use crate::layout::whitespace::whitespace_hangs;
 use crate::layout::{ContentWidths, LineMetrics, Style};
@@ -39,6 +40,10 @@ pub(crate) struct RunData {
     /// This can happen when ligatures span across styles, or (awkwardly) if a style changes within
     /// a grapheme.
     pub(crate) has_mixed_style_atoms: bool,
+    /// Set if the run has a tab.
+    pub(crate) tabs: Option<RunTabs>,
+    /// Whether the advances of this run are rounded to whole layout units.
+    pub(crate) whole_advances: bool,
 }
 
 /// The metrics of a run's box. This differs from the style-derived box by taking into account any
@@ -232,6 +237,16 @@ pub(crate) struct LayoutData<B: Brush> {
     /// For the line height calculation quirk: per style, whether its span box is on every line the
     /// span has content on. Empty without the quirk.
     pub(crate) quirk_keeps_line_height: Vec<bool>,
+    /// The edges of spans, by character (see [`Layout::set_span_edges`](super::Layout::set_span_edges)).
+    pub(crate) char_edges: Vec<CharEdges>,
+    /// The spans [`Self::char_edges`] are from.
+    pub(crate) edged_spans: Vec<EdgedSpan<B>>,
+    /// Whether any run has [`RunData::tabs`].
+    pub(crate) has_tabs: bool,
+    /// Whether any run has [`RunData::whole_advances`].
+    pub(crate) has_whole_advances: bool,
+    /// Per style, the distance of tab stops. Empty for the default.
+    pub(crate) tab_sizes: Vec<TabSize>,
 
     // Output of line breaking
     /// The lines in the
@@ -290,6 +305,11 @@ impl<B: Brush> Default for LayoutData<B> {
             indent_amount: 0.0,
             indent_options: IndentOptions::default(),
             quirk_keeps_line_height: Vec::new(),
+            char_edges: Vec::new(),
+            edged_spans: Vec::new(),
+            has_tabs: false,
+            has_whole_advances: false,
+            tab_sizes: Vec::new(),
         }
     }
 }
@@ -307,6 +327,11 @@ impl<B: Brush> LayoutData<B> {
         self.indent_amount = 0.0;
         self.indent_options = IndentOptions::default();
         self.quirk_keeps_line_height.clear();
+        self.char_edges.clear();
+        self.edged_spans.clear();
+        self.has_tabs = false;
+        self.has_whole_advances = false;
+        self.tab_sizes.clear();
         self.styles.clear();
         self.style_metrics.clear();
         self.inline_boxes.clear();
@@ -400,6 +425,17 @@ impl<B: Brush> LayoutData<B> {
         };
 
         let font = &self.shaped_text.fonts()[shaped_run.font_index];
+        let slice = self.shaped_text.run_slice(shaped_run_idx as u32);
+        let tabs = slice.shaped_clusters().iter().find(|c| is_tab(c));
+        let tabs = tabs.and_then(|tab| {
+            RunTabs::new(
+                &font.font,
+                shaped_run.font_size,
+                &self.shaped_text.normalized_coords()[shaped_run.normalized_coords_range],
+                spacing.word + spacing.letter,
+                tab.style_index,
+            )
+        });
         let run = RunData {
             font_attrs: fontique::Attributes {
                 width: run_style.font_width,
@@ -411,8 +447,11 @@ impl<B: Brush> LayoutData<B> {
             spacing,
             run_box,
             has_mixed_style_atoms,
+            tabs,
+            whole_advances: false,
         };
 
+        self.has_tabs |= tabs.is_some();
         self.runs.push(run);
     }
 
@@ -530,10 +569,10 @@ impl ContentWidthsMeasurer {
             let slice = layout_data.shaped_text.run_slice(run_idx as u32);
             let run_spacing = run.spacing;
 
-            if run_spacing.is_zero() {
-                self.measure_text_run::<B, false>(&layout_data.styles, slice, run_spacing);
+            if run_spacing.is_zero() && !layout_data.has_extra_space() {
+                self.measure_text_run::<B, false>(layout_data, run, slice, run_spacing);
             } else {
-                self.measure_text_run::<B, true>(&layout_data.styles, slice, run_spacing);
+                self.measure_text_run::<B, true>(layout_data, run, slice, run_spacing);
             }
         }
 
@@ -568,10 +607,12 @@ impl ContentWidthsMeasurer {
     #[inline(always)]
     fn measure_text_run<B: Brush, const SPACED: bool>(
         &mut self,
-        styles: &[Style<B>],
+        layout_data: &LayoutData<B>,
+        run: &RunData,
         slice: ShapedSlice<'_>,
         spacing: Spacing,
     ) {
+        let styles = &layout_data.styles;
         let clusters = slice.shaped_clusters();
         // The cluster index at which nothing has been placed on the current line yet, if any.
         let mut empty_at = if self.line_has_content { usize::MAX } else { 0 };
@@ -606,10 +647,21 @@ impl ContentWidthsMeasurer {
             }
 
             let mut advance = cluster.advance;
-            if SPACED && is_atom_start {
-                advance += spacing
-                    .gaps(whitespace, cluster.is_default_ignorable())
-                    .total();
+            let mut edges = 0.;
+            if SPACED {
+                let (start, end) = layout_data.edges_of(cluster.chars_range().into());
+                advance += run.rounding(cluster);
+                if let Some(tabs) = run.tabs
+                    && whitespace == Whitespace::Tab
+                {
+                    advance = tabs.advance(self.running_max_width + start, &layout_data.tab_sizes);
+                } else if is_atom_start {
+                    advance += spacing
+                        .gaps(whitespace, cluster.is_default_ignorable())
+                        .total();
+                }
+                edges = start + end;
+                advance += edges;
             }
             self.running_min_width += advance;
             self.running_max_width += advance;
@@ -628,7 +680,8 @@ impl ContentWidthsMeasurer {
                             )
                         }));
             if hangs {
-                self.running_hanging_whitespace += advance;
+                // The edges of a span around whitespace stay on the line
+                self.running_hanging_whitespace += advance - edges;
                 self.hangs_conditionally =
                     style.white_space_collapse == WhiteSpaceCollapse::Preserve;
             } else {

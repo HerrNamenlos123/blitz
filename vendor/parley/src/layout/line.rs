@@ -1,7 +1,6 @@
 // Copyright 2021 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::BaselineShift;
 use crate::inline_box::inline_object_box_index;
 use crate::layout::data::BreakReason;
 use crate::layout::data::LineData;
@@ -10,10 +9,11 @@ use crate::layout::run::Run;
 use crate::layout::spacing::Gaps;
 use crate::layout::{SpanMetrics, Style};
 use crate::style::Brush;
+use crate::{BaselineShift, WhiteSpaceCollapse};
 
 use core::ops::Range;
 use parley_engine::Glyph;
-use parley_engine::shape::ShapedCluster;
+use parley_engine::shape::{Character, ShapedCluster, Whitespace};
 
 /// Line in a text layout.
 #[derive(Copy, Clone)]
@@ -36,6 +36,32 @@ impl<'a, B: Brush> Line<'a, B> {
     /// Returns the range of text for the line.
     pub fn text_range(&self) -> Range<usize> {
         self.data.text_range.into()
+    }
+
+    /// The index of the character that starts the white space at the end of the line that has no
+    /// box: forced line breaks, and what collapses there.
+    fn content_end(&self) -> u32 {
+        let characters = self.layout.data.shaped_text.characters();
+        // At the end of the text, collapsible white space was either removed before or is meant
+        // to stay (in an editor)
+        if self.data.break_reason == BreakReason::None {
+            return characters.len() as u32;
+        }
+        let char_at = |byte: usize| {
+            characters.partition_point(|character| (character.text_byte_start as usize) < byte)
+        };
+        let range = self.data.text_range;
+        let line = &characters[char_at(range.start)..char_at(range.end)];
+        let has_no_box = |character: &&Character| match character.whitespace {
+            Whitespace::Newline => true,
+            Whitespace::Space | Whitespace::Tab => matches!(
+                self.layout.styles()[usize::from(character.style_index)].white_space_collapse,
+                WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
+            ),
+            _ => false,
+        };
+        let trailing = line.iter().rev().take_while(has_no_box).count();
+        (char_at(range.end) - trailing) as u32
     }
 
     /// Returns the number of items in the line.
@@ -105,6 +131,13 @@ impl<'a, B: Brush> Line<'a, B> {
         }
     }
 
+    /// The coordinate of the baseline of the span box of style `style_index`, and the box's
+    /// metrics.
+    pub fn span_box(&self, style_index: u16) -> (f32, SpanMetrics) {
+        let metrics = &self.layout.data.style_metrics[usize::from(style_index)];
+        (self.style_baseline(style_index), metrics.span_metrics())
+    }
+
     /// Returns an iterator over the runs for the line.
     pub fn runs(&self) -> impl Iterator<Item = Run<'a, B>> + 'a + Clone + use<'a, B> {
         let copy = self.clone();
@@ -132,6 +165,7 @@ impl<'a, B: Brush> Line<'a, B> {
             item_index: 0,
             clusters_consumed: 0,
             offset: 0.,
+            content_end: self.content_end(),
         }
     }
 }
@@ -260,6 +294,8 @@ pub struct GlyphRun<'a, B: Brush> {
     offset: f32,
     baseline: f32,
     advance: f32,
+    /// The parts of [`Self::advance`] at its left and right end that aren't content.
+    around: (f32, f32),
 }
 
 impl<'a, B: Brush> GlyphRun<'a, B> {
@@ -306,6 +342,14 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
         self.advance
     }
 
+    /// Returns the start and end coordinates of the run along the baseline, without the
+    /// [edges](Layout::set_span_edges) of spans at its ends and without white space that
+    /// collapses at the end of the line.
+    pub fn content_range(&self) -> (f32, f32) {
+        let (left, right) = self.around;
+        (self.offset + left, self.offset + self.advance - right)
+    }
+
     /// Returns an iterator over the glyphs in the run.
     pub fn glyphs(&self) -> impl Iterator<Item = Glyph> + 'a + Clone + use<'a, B> {
         self.run.glyphs_in(self.shaped_clusters.into())
@@ -333,9 +377,45 @@ struct GlyphRunIter<'a, B: Brush> {
     /// Cursor within the shaped clusters of the run at `item_index` in visual order.
     clusters_consumed: u32,
     offset: f32,
+    /// See [`Line::content_end`].
+    content_end: u32,
 }
 
 impl<'a, B: Brush> GlyphRunIter<'a, B> {
+    /// The space at the left and right end of the glyph run with the clusters `range` that isn't
+    /// content: span edges, and white space from [`Self::content_end`] on.
+    fn around_content(
+        &self,
+        clusters: &[ShapedCluster],
+        gaps: Option<&[Gaps]>,
+        range: Range<u32>,
+        is_rtl: bool,
+    ) -> (f32, f32) {
+        let data = &self.line.layout.data;
+        let range = range.start as usize..range.end as usize;
+        let mut after = 0.;
+        let mut last = None;
+        for index in range.clone().rev() {
+            let chars = clusters[index].chars_range();
+            let (_, end_edge) = data.edges_of(chars.clone().into());
+            if chars.start < self.content_end {
+                after += end_edge;
+                last = Some(index);
+                break;
+            }
+            after += clusters[index].advance + gaps.map_or(0., |gaps| gaps[index].total());
+        }
+        // Without content, all of it is after the (empty) content
+        let before = last.map_or(0., |_| {
+            data.edges_of(clusters[range.start].chars_range().into()).0
+        });
+        if is_rtl {
+            (after, before)
+        } else {
+            (before, after)
+        }
+    }
+
     /// The layout's inline box `box_index`, positioned at `offset` along the line.
     fn positioned_inline_box(&self, box_index: usize, offset: f32) -> PositionedLayoutItem<'a, B> {
         let inline_box = &self.line.layout.data.inline_boxes[box_index].inline_box;
@@ -447,6 +527,7 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                 );
                 let offset = self.offset;
                 self.offset += advance;
+                let around = self.around_content(shaped_clusters, cluster_gaps, consumed, is_rtl);
                 return Some(PositionedLayoutItem::GlyphRun(GlyphRun {
                     run,
                     style_index,
@@ -456,6 +537,7 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                         + self.line.data.metrics.offset,
                     baseline: self.line.style_baseline(style_index),
                     advance,
+                    around,
                 }));
             }
 
