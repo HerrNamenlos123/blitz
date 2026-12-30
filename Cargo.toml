@@ -28,7 +28,7 @@ members = [
     "examples/wgpu_texture",
     "examples/wasm_hello",
 ]
-exclude = ["sites"]
+exclude = ["sites", "vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -99,13 +99,14 @@ dioxus-cli-config = { version = "0.8.0-alpha.4" }
 dioxus-vdom-macro = { version = "0.8.0-alpha.4" }
 
 # Taffy + Parley + Fontations
-taffy = { version = "0.17", default-features = false, features = [
+taffy = { path = "./vendor/taffy", default-features = false, features = [
     "std",
     "flexbox",
     "flexbox_balance",
     "grid",
     "grid_lanes",
     "block_layout",
+    "table_layout",
     "content_size",
     "calc",
     "detailed_layout_info",
