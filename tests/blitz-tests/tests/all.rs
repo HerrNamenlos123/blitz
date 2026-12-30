@@ -97,6 +97,7 @@ mod pseudo_element_flow_classification;
 mod pseudo_element_update;
 mod quirks_image_line_height;
 mod quirks_mode;
+mod quirks_tables;
 mod raster_image_paint;
 mod redirected_image;
 mod rem_after_viewport_change;

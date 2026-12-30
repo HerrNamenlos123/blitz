@@ -113,7 +113,7 @@ pub struct LayoutPassState<'doc> {
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
     /// The minimum heights the quirks-mode rules give the root and the body (see
     /// `layout::quirks`).
-    quirks_floors: quirks::Floors,
+    pub(crate) quirks_floors: quirks::Floors,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -219,7 +219,8 @@ impl LayoutPassState<'_> {
         &mut self.nodes[dom_node_id(node_id)]
     }
 
-    /// Gives the root or the body the minimum height the quirks-mode rules ask for.
+    /// Gives the root and the body the minimum height, and other boxes the percentage height,
+    /// that the quirks-mode rules ask for.
     fn apply_quirks_floor(
         &self,
         dom_id: crate::NodeId,
@@ -233,6 +234,8 @@ impl LayoutPassState<'_> {
             .map(|(_, min_height)| min_height);
         if let Some(min_height) = min_height {
             style.set_quirks_min_height(min_height);
+        } else if let Some(height) = self.quirks_percent_height(dom_id, &style.style) {
+            style.set_quirks_height(height);
         }
     }
 

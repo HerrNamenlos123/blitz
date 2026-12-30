@@ -11,6 +11,10 @@
 //! height the box would have anyway, so a document whose content is taller than the viewport
 //! still grows with its content, and one whose content is shorter has the viewport's height.
 //!
+//! A percentage height on a box in the body also has a meaning it lacks in CSS: where the
+//! containing block's height is `auto`, it resolves against the next ancestor whose height is
+//! known, in the end the body (§3.5). See [`LayoutPassState::quirks_percent_height`].
+//!
 //! The rules are written in terms of the block axis, which for a horizontal writing mode is
 //! the vertical one. A document with a vertical writing mode is laid out with the rules for
 //! its horizontal axis, which the rules do not ask for.
@@ -29,6 +33,7 @@ use blitz_traits::node_id::NodeId;
 use stylo_taffy::CopyStyleGetters;
 
 use crate::document::BaseDocument;
+use crate::layout::LayoutPassState;
 use crate::node::Node;
 use crate::quirks::QuirksMode;
 
@@ -46,6 +51,9 @@ pub(crate) struct Floors {
     /// The body element and the minimum height the rules give it, in the terms of the box's own
     /// `box-sizing`.
     pub(crate) body: Option<(NodeId, f32)>,
+    /// The body element and the height its content box has, before its content makes it
+    /// taller. Percentage heights inside the body resolve against it (§3.5).
+    pub(crate) body_content: Option<(NodeId, f32)>,
 }
 
 /// The measurements the rules need from a box.
@@ -112,47 +120,55 @@ impl Floors {
         let Some(root_style) = root.primary_styles() else {
             return floors;
         };
-        // The rules apply to a root element whose height is not set: a root element with a
-        // height of its own is laid out by the CSS rules alone.
-        if !height_is_auto(&root_style) {
-            return floors;
-        }
         let Some(root_edges) = edges(&root_style, width, height) else {
             return floors;
         };
 
         // The root element fills the viewport: its border box is the viewport's height less its
-        // own margins (§3.6).
-        let root_border_box = height - root_edges.block_margin;
-        let root_content_box = root_border_box - root_edges.block_padding_border;
-        floors.root = Some((
-            root.id,
-            minimum(
-                root_border_box,
-                root_content_box,
-                root_edges.border_box,
-                root_edges.min_height,
-            ),
-        ));
+        // own margins (§3.6). With a height of its own it is laid out by the CSS rules alone.
+        let root_content_box = if height_is_auto(&root_style) {
+            let root_border_box = height - root_edges.block_margin;
+            let root_content_box = root_border_box - root_edges.block_padding_border;
+            floors.root = Some((
+                root.id,
+                minimum(
+                    root_border_box,
+                    root_content_box,
+                    root_edges.border_box,
+                    root_edges.min_height,
+                ),
+            ));
+            root_content_box
+        } else if let Some(height) = content_height(&root_style, &root_edges, height) {
+            height
+        } else {
+            return floors;
+        };
 
-        // The body fills the html element: its border box is the html element's content box
-        // less its own margins (§3.7).
         let Some(body) = body else {
             return floors;
         };
         let Some(body_style) = body.primary_styles() else {
             return floors;
         };
-        if !height_is_auto(&body_style) || !body_is_in_flow(&body_style) {
-            return floors;
-        }
         // The body's margins and padding resolve against the html element's content width.
         let containing_width = width - root_edges.inline_margin - root_edges.inline_padding_border;
         let Some(body_edges) = edges(&body_style, containing_width, root_content_box) else {
             return floors;
         };
+        if !height_is_auto(&body_style) {
+            floors.body_content = content_height(&body_style, &body_edges, root_content_box)
+                .map(|height| (body.id, height));
+            return floors;
+        }
+        // The body fills the html element: its border box is the html element's content box
+        // less its own margins (§3.7).
+        if !body_is_in_flow(&body_style) {
+            return floors;
+        }
         let body_border_box = root_content_box - body_edges.block_margin;
         let body_content_box = body_border_box - body_edges.block_padding_border;
+        floors.body_content = Some((body.id, body_content_box));
         floors.body = Some((
             body.id,
             minimum(
@@ -164,6 +180,76 @@ impl Floors {
         ));
         floors
     }
+}
+
+impl LayoutPassState<'_> {
+    /// The height, in pixels, that the percentage height calculation quirk (§3.5) gives a box
+    /// with a percentage height in a containing block of `auto` height, as in the
+    /// `<table height="100%">` around old mail. `None` where the CSS rules apply.
+    pub(crate) fn quirks_percent_height(
+        &self,
+        node_id: NodeId,
+        style: &ComputedValues,
+    ) -> Option<f32> {
+        let (body_id, body_content) = self.quirks_floors.body_content?;
+        let percentage = match &style.get_position().height {
+            Size::LengthPercentage(height) => match height.0.unpack() {
+                Unpacked::Percentage(percentage) => percentage.0,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if is_table_part(style.get_box().display) {
+            return None;
+        }
+        // The body's own percentage resolves against the html element, whose height is then
+        // the viewport's unless it is set.
+        if node_id == body_id {
+            return matches!(style.get_position().box_sizing, BoxSizing::ContentBox)
+                .then_some(body_content);
+        }
+        let mut node = &self.nodes[node_id];
+        loop {
+            node = &self.nodes[node.layout_parent.get()?];
+            if node.id == body_id {
+                return Some(percentage * body_content);
+            }
+            let style = node.primary_styles()?;
+            let display = style.get_box().display;
+            // A cell, or a flex or grid container, decides itself what a percentage means.
+            if is_table_part(display)
+                || matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid)
+            {
+                return None;
+            }
+            match &style.get_position().height {
+                Size::Auto => {}
+                Size::LengthPercentage(height)
+                    if matches!(style.get_position().box_sizing, BoxSizing::ContentBox) =>
+                {
+                    match height.0.unpack() {
+                        Unpacked::Length(height) => return Some(percentage * height.px()),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Whether the box is a part of a table other than the table itself.
+fn is_table_part(display: Display) -> bool {
+    matches!(
+        display.inside(),
+        DisplayInside::TableCell
+            | DisplayInside::TableRow
+            | DisplayInside::TableRowGroup
+            | DisplayInside::TableHeaderGroup
+            | DisplayInside::TableFooterGroup
+            | DisplayInside::TableColumn
+            | DisplayInside::TableColumnGroup
+    )
 }
 
 /// The minimum height a box gets, in the terms of its own `box-sizing`.
@@ -185,6 +271,20 @@ fn minimum(
 /// Whether the box's height is not set, which is when the quirks-mode rules apply to it.
 fn height_is_auto(style: &ComputedValues) -> bool {
     matches!(style.get_position().height, Size::Auto)
+}
+
+/// The height of the content box of a box with a set height, where a percentage resolves
+/// against `containing_height`. `None` for the sizing keywords and `calc()`.
+fn content_height(style: &ComputedValues, edges: &Edges, containing_height: f32) -> Option<f32> {
+    let Size::LengthPercentage(height) = &style.get_position().height else {
+        return None;
+    };
+    let height = used_length(&height.0, containing_height)?;
+    Some(if edges.border_box {
+        height - edges.block_padding_border
+    } else {
+        height
+    })
 }
 
 /// Whether the body is laid out in flow, which the quirks-mode rules ask for.
@@ -231,11 +331,11 @@ fn edges(style: &ComputedValues, containing_width: f32, containing_height: f32) 
     let inline_border = border_width(&border.border_left_width, border.border_left_style)
         + border_width(&border.border_right_width, border.border_right_style);
 
-    let min_height = match &style.get_position().height {
+    let min_height = match &style.get_position().min_height {
         Size::Auto => None,
         Size::LengthPercentage(length) => Some(used_length(&length.0, containing_height)?),
         // The sizing keywords are not lengths.
-        _ => return None,
+        _ => None,
     };
 
     Some(Edges {

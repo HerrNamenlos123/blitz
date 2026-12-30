@@ -78,6 +78,9 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     /// box's own `box-sizing`. It replaces the style's own `min-height`, which is a floor as
     /// well, so the larger of the two is what the rules ask for.
     pub quirks_min_height: Option<f32>,
+    /// The height, in pixels, that the quirks-mode rules resolve this box's percentage height
+    /// to, in the terms of the box's own `box-sizing`.
+    pub quirks_height: Option<f32>,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -113,6 +116,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             #[cfg(feature = "table")]
             collapsed_border_spacing: None,
             quirks_min_height: None,
+            quirks_height: None,
         }
     }
 
@@ -136,6 +140,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             #[cfg(feature = "table")]
             collapsed_border_spacing: None,
             quirks_min_height: None,
+            quirks_height: None,
         }
     }
 
@@ -284,10 +289,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let mut size = self.size(taffy::Size {
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
-        })
+        });
+        if let Some(height) = self.quirks_height {
+            size.height = taffy::Dimension::length(height);
+        }
+        size
     }
 
     #[inline]
@@ -557,6 +566,11 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     /// of the box's own `box-sizing`.
     pub fn set_quirks_min_height(&mut self, min_height: f32) {
         self.quirks_min_height = Some(min_height);
+    }
+
+    /// Sets the height the quirks-mode rules resolve this box's percentage height to.
+    pub fn set_quirks_height(&mut self, height: f32) {
+        self.quirks_height = Some(height);
     }
 
     /// Item alignment in the layout writing mode's block axis. With the feature on, `self-start`/`self-end`

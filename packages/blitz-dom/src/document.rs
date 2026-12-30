@@ -663,6 +663,7 @@ impl BaseDocument {
         for sheet in config.ua_stylesheets {
             doc.add_user_agent_stylesheet(sheet);
         }
+        doc.sync_quirks_stylesheet();
 
         // Stylo data on the root node container is needed to render the node
         let stylo_element_data = StyloElementData {
@@ -787,6 +788,19 @@ impl BaseDocument {
         self.stylist.set_quirks_mode(quirks_mode);
         if let NodeData::Document(data) = &mut self.root_node_mut().data {
             data.quirks_mode = quirks_mode;
+        }
+        self.sync_quirks_stylesheet();
+    }
+
+    /// Adds the quirks-mode rules to the default user-agent stylesheet, or removes them.
+    fn sync_quirks_stylesheet(&mut self) {
+        let has_default = self
+            .useragent_stylesheets()
+            .any(|sheet| *sheet == UserAgentStylesheet::default_sheet().0);
+        if has_default && self.quirks_mode == QuirksMode::Quirks {
+            self.add_user_agent_stylesheet(UserAgentStylesheet::quirks_sheet());
+        } else {
+            self.remove_user_agent_stylesheet(&UserAgentStylesheet::quirks_sheet());
         }
     }
 

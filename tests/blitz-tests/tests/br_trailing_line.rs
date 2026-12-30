@@ -55,7 +55,7 @@ fn negative_margin_bottom_pulls_up_sibling() {
 fn hn_comhead_structure() {
     // Mimics HN: td > [div(inline content, margin-bottom:-10px), br, div.comment]
     let doc = layout_doc(
-        r#"<html><body style="margin:0; font-size:12px;">
+        r#"<!DOCTYPE html><html><body style="margin:0; font-size:12px;">
             <table border="0"><tr><td class="default"><div id="head" style="margin-top:2px; margin-bottom:-10px;"><span class="comhead">user 1 hour ago</span></div><br>
             <div id="comment"><span>Comment text</span></div></td></tr></table>
         </body></html>"#,
