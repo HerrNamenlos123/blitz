@@ -3,17 +3,23 @@
 //! <https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints>
 
 use markup5ever::{local_name, ns};
+use selectors::matching::QuirksMode;
 use selectors::sink::Push;
 use style::Atom;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::color::AbsoluteColor;
+use style::properties::longhands::background_image;
 use style::properties::{Importance, PropertyDeclaration, PropertyDeclarationBlock};
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::Locked;
 use style::stylesheets::layer_rule::LayerOrder;
+use style::stylesheets::{CorsMode, CssRuleType};
+use style::url::UrlInitiator;
 use style::values::computed::text::TextAlign as StyloTextAlign;
 use style::values::generics::{NonNegative, length::Size};
+use style::values::specified::image::Image;
+use style::values::specified::url::SpecifiedUrl;
 use style::values::specified::{
     BorderSideWidth, Color, ColorPropertyValue, LengthPercentage, Margin, NoCalcLength,
     NoCalcPercentage, XLang,
@@ -649,6 +655,30 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             && let Some(color) = parse_color_attr(value)
         {
             hints.push(PropertyDeclaration::BackgroundColor(color));
+        }
+
+        // `background` on `body` and table elements maps to `background-image`. The hints do
+        // not know the document's base URL, so only absolute URLs load.
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-page
+        // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
+        if *name == local_name!("background")
+            && elem.name.ns == ns!(html)
+            && matches_tag!(
+                tag,
+                "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+            )
+            && !value.trim().is_empty()
+        {
+            let url_data = crate::url::DocumentUrl::default().url_extra_data();
+            let url = SpecifiedUrl::new_from_untainted_string(
+                value.trim().to_owned(),
+                &super::author_parser_context(&url_data, CssRuleType::Style, QuirksMode::NoQuirks),
+                CorsMode::None,
+                UrlInitiator::Css,
+            );
+            hints.push(PropertyDeclaration::BackgroundImage(
+                background_image::SpecifiedValue(vec![Image::Url(url)].into()),
+            ));
         }
 
         if *name == local_name!("hidden") {
