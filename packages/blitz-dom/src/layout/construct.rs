@@ -33,8 +33,8 @@ use crate::{
 };
 
 use super::{
-    damage::ALL_DAMAGE, list::collect_list_item_children, replaced::is_inline_box_element,
-    table::build_table_context,
+    damage::ALL_DAMAGE, inline::has_inline_space, list::collect_list_item_children,
+    replaced::is_inline_box_element, table::build_table_context,
 };
 
 const DUMMY_NAME: QualName = qual_name!("div", html);
@@ -462,7 +462,82 @@ pub(crate) fn collect_layout_children(
     container_node_id: NodeId,
     out: &mut LayoutChildren,
 ) {
-    collect_layout_children_with_wrap(doc, container_node_id, out, None)
+    collect_layout_children_with_wrap(doc, container_node_id, out, None);
+    if doc.nodes[container_node_id].is_split_inline() {
+        add_split_inline_ends(doc, container_node_id, out);
+    }
+}
+
+/// Whether a box without content in the flow has a line of text nevertheless: a list item, for its
+/// marker, and an end of a split inline element, for its margin, border or padding.
+pub(crate) fn needs_line(node: &Node) -> bool {
+    node.flags
+        .intersects(NodeFlags::HAS_SPLIT_START | NodeFlags::HAS_SPLIT_END)
+        || (node.element_data()).is_some_and(|element| element.list_item_data.is_some())
+}
+
+/// Mark the anonymous blocks that have the start and the end of the split inline element
+/// `node_id`. Where a block comes first or last there is no such anonymous block, and an empty one
+/// is made if the element has space there: that gives it a line of its own.
+fn add_split_inline_ends(doc: &mut BaseDocument, node_id: NodeId, out: &mut LayoutChildren) {
+    for at_start in [true, false] {
+        let in_flow = |id: &NodeId| {
+            let node = &doc.nodes[*id];
+            !node.is_out_of_flow() && node.display_style().is_none_or(|d| !d.is_none())
+        };
+        let position = if at_start {
+            out.children.iter().position(in_flow)
+        } else {
+            out.children.iter().rposition(in_flow)
+        };
+        let Some(position) = position else {
+            continue;
+        };
+        let outermost = &doc.nodes[out.children[position]];
+        let is_piece = out.anonymous_blocks.contains(&out.children[position])
+            && (outermost.primary_styles())
+                .is_some_and(|s| s.pseudo() == Some(PseudoElement::ServoAnonymousBox));
+        // A split inline element there has the ends of both
+        if !is_piece && (outermost.display_style()).is_some_and(|d| d.is_inline_flow()) {
+            continue;
+        }
+        let flag = if at_start {
+            NodeFlags::HAS_SPLIT_START
+        } else {
+            NodeFlags::HAS_SPLIT_END
+        };
+        if is_piece {
+            doc.nodes[out.children[position]].flags.insert(flag);
+        } else if has_space_at_end(&doc.nodes[node_id], at_start) {
+            let piece = new_anonymous_box(doc, node_id, PseudoElement::ServoAnonymousBox, None);
+            doc.nodes[piece].flags.insert(flag);
+            out.anonymous_blocks.push(piece);
+            let index = if at_start { position } else { position + 1 };
+            out.children.insert(index, piece);
+        }
+    }
+}
+
+/// Whether a split inline element, or one that starts (or ends) together with it, has a margin,
+/// border or padding at its start (or end).
+fn has_space_at_end(node: &Node, at_start: bool) -> bool {
+    let mut node = node;
+    loop {
+        let has_space = (node.primary_styles()).is_some_and(|s| has_inline_space(&s, at_start));
+        if has_space {
+            return true;
+        }
+        let parent = node.parent.map(|id| node.with(id));
+        match parent {
+            Some(parent)
+                if parent.is_split_inline()
+                    && parent.is_outermost_flow_child(node.id, at_start) =>
+            {
+                node = parent;
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn collect_layout_children_with_wrap(
@@ -570,7 +645,11 @@ fn collect_layout_children_with_wrap(
     // Skip further construction if the node has no children or psuedo-children
     {
         let node = &doc.nodes[container_node_id];
-        if node.children.is_empty() && node.before().is_none() && node.after().is_none() {
+        if node.children.is_empty()
+            && node.before().is_none()
+            && node.after().is_none()
+            && !needs_line(node)
+        {
             return;
         }
     }
@@ -630,6 +709,9 @@ fn collect_layout_children_with_wrap(
 
         DisplayInside::Table => {
             let table_context = build_table_context(doc, container_node_id);
+            if table_context.collapsed.is_some() {
+                doc.deferred_collapsed_tables.push(container_node_id);
+            }
             #[allow(clippy::arc_with_non_send_sync)]
             let data = SpecialElementData::TableRoot(Arc::new(table_context));
             doc.nodes[container_node_id]
@@ -684,20 +766,21 @@ fn collect_layout_children_with_wrap(
             let mut classification = FlowClassification::default();
             classify_flow_children(doc, container_node_id, &mut classification);
 
-            // Inline box whose in-flow content is block-level only: it is laid out as block
-            // boxes, so paint must not draw its own box over them.
+            // An inline element with block-level content is split by it
+            let is_inline_box = (doc.nodes[container_node_id].element_data())
+                .is_some_and(|element| is_inline_box_element(&element.name.local));
             if doc.nodes[container_node_id]
                 .display_style()
                 .is_some_and(|display| display.is_inline_flow())
                 && !classification.all_inline
-                && !classification.has_inline_level
+                && !is_inline_box
             {
                 doc.nodes[container_node_id]
                     .flags
-                    .insert(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+                    .insert(NodeFlags::IS_SPLIT_INLINE);
             }
 
-            if classification.all_out_of_flow {
+            if classification.all_out_of_flow && !needs_line(&doc.nodes[container_node_id]) {
                 // Contents-transparent: a display:contents child may be
                 // holding the out-of-flow elements (otherwise the contents
                 // node itself would be pushed as a layout box).
@@ -1483,6 +1566,8 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                         } else {
                             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                            // It may have had a block inside it before
+                            node.flags.remove(NodeFlags::IS_SPLIT_INLINE);
                             for child_id in inline_children_and_pseudos(&nodes[node_id]) {
                                 find_inline_layout_embedded_boxes_recursive(
                                     nodes,

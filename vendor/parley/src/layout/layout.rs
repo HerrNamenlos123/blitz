@@ -276,6 +276,14 @@ impl<B: Brush> Layout<B> {
         self.data.indent_options = options;
     }
 
+    /// Sets how much wider than the available width a line can be without wrapping, for a width
+    /// that was calculated from the content with rounding. Alignment doesn't take it into account.
+    ///
+    /// The same as for [`Self::set_text_indent`] applies to when to call this.
+    pub fn set_fit_tolerance(&mut self, tolerance: f32) {
+        self.data.fit_tolerance = tolerance;
+    }
+
     /// Use the [line height calculation quirk] of HTML's quirks and limited-quirks modes: a span
     /// box, the root's strut included, only counts towards the height of a line that has text
     /// directly inside the span.

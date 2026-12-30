@@ -3,6 +3,7 @@
 use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use debug_timer::debug_timer;
 use kurbo::{Affine, Rect};
@@ -32,8 +33,9 @@ use crate::{
         },
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
         inline::build_inline_layout_into,
+        table::{TableContext, resolve_collapsed_borders},
     },
-    node::TextBrush,
+    node::{SpecialElementData, TextBrush},
 };
 
 impl BaseDocument {
@@ -383,7 +385,27 @@ impl BaseDocument {
         }
     }
 
+    fn resolve_collapsed_tables(&mut self) {
+        for table_id in std::mem::take(&mut self.deferred_collapsed_tables) {
+            let Some(context) = self.nodes.get(table_id).and_then(|n| n.table_context()) else {
+                continue;
+            };
+            let collapsed = resolve_collapsed_borders(self, table_id, &context.columns);
+            let context = TableContext {
+                columns: context.columns.clone(),
+                collapsed: Some(collapsed),
+            };
+            if let Some(element) = self.nodes[table_id].element_data_mut() {
+                #[allow(clippy::arc_with_non_send_sync)]
+                let data = SpecialElementData::TableRoot(Arc::new(context));
+                element.special_data = data;
+            }
+        }
+    }
+
     pub fn resolve_deferred_tasks(&mut self) {
+        self.resolve_collapsed_tables();
+
         let mut deferred_construction_nodes = std::mem::take(&mut self.deferred_construction_nodes);
 
         // Deduplicate deferred tasks by node_id to avoid redundant work

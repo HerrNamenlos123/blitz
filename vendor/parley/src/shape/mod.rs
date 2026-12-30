@@ -13,7 +13,7 @@ use super::layout::Layout;
 use super::resolve::{ResolveContext, ResolvedStyle};
 use super::style::{Brush, FontFeature};
 use crate::FloatedBox;
-use crate::util::{nearly_eq, nearly_zero};
+use crate::util::{nearly_eq, nearly_zero, used_font_size};
 use crate::{FontContext, FontData, Spacing};
 
 use fontique::{self, Query, QueryFamily, QueryFont};
@@ -168,7 +168,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
                 char_end: char_end as u32,
                 options: ShapeOptions {
                     language: item_style.locale,
-                    font_size: item_style.font_size,
+                    font_size: used_font_size(item_style.font_size),
                     // TODO: Keep the logical font size in `ResolvedStyle` instead of
                     // dividing the scale back out.
                     point_size: item_style.font_size / scale,

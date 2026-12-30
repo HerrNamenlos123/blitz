@@ -487,7 +487,8 @@ pub(crate) fn style(
     let font_size = font_styles.font_size.used_size.0.px();
     let line_height = match font_styles.line_height {
         stylo::LineHeight::Normal => parley::LineHeight::NORMAL,
-        stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
+        // The computed font size, which can differ from the one the text is shaped at
+        stylo::LineHeight::Number(num) => parley::LineHeight::Absolute(num.0 * font_size),
         stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
     };
     let vertical_align = self::vertical_align(style);

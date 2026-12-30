@@ -107,6 +107,13 @@ pub trait TableContainerStyle: CoreStyle {
     fn table_layout(&self) -> TableLayout {
         Style::<Self::CustomIdent>::DEFAULT.table_layout
     }
+
+    /// Whether the percentage widths of the columns don't make the table wider than its content.
+    /// They don't in a table inside a cell without a width, as the width of the cell comes from it
+    #[inline(always)]
+    fn ignores_percentages_in_content_width(&self) -> bool {
+        false
+    }
 }
 
 /// The set of styles required for the descendants of a Table container

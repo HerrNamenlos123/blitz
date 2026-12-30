@@ -9,10 +9,12 @@ use blitz_traits::node_id::NodeId;
 use parley::layout::{SpanEdges, TabSize};
 use parley::{Line, PositionedLayoutItem};
 use smallvec::SmallVec;
+use style::computed_values::direction::T as Direction;
 use style::properties::ComputedValues;
 use style::values::computed::{CSSPixelLength, LengthPercentage};
 use style::values::generics::length::GenericLengthOrNumber;
 use style::values::specified::box_::DisplayInside;
+use stylo_taffy::CopyStyleGetters;
 use taffy::Rect;
 
 use crate::layout::quirks::border_width;
@@ -27,6 +29,10 @@ pub(crate) struct BoxedSpan {
     pub(crate) text_index: usize,
     /// Whether white space came right before the element.
     pub(crate) after_space: bool,
+    /// Whether the element starts and ends here. A block inside it splits it into pieces, and only
+    /// the first and last of them have these ends.
+    pub(crate) starts: bool,
+    pub(crate) ends: bool,
 }
 
 /// The part of a non-atomic inline element's box that is on one line, in CSS pixels.
@@ -49,6 +55,18 @@ struct Sides {
 }
 
 impl Sides {
+    fn clear_left(&mut self) {
+        self.margin.left = 0.0;
+        self.border.left = 0.0;
+        self.padding.left = 0.0;
+    }
+
+    fn clear_right(&mut self) {
+        self.margin.right = 0.0;
+        self.border.right = 0.0;
+        self.padding.right = 0.0;
+    }
+
     /// Percentages resolve against `basis`, the width of the containing block. The vertical
     /// margins of inline elements do nothing and are left out.
     fn of(style: &ComputedValues, basis: f32) -> Self {
@@ -114,6 +132,33 @@ pub(crate) fn has_box_sides(style: &ComputedValues) -> bool {
         && border.border_bottom_style.none_or_hidden())
 }
 
+/// Whether the element has a margin, border or padding at its start (or end) that can be other than
+/// zero.
+pub(crate) fn has_inline_space(style: &ComputedValues, at_start: bool) -> bool {
+    use style::values::computed::Margin;
+    let is_zero = |length: &LengthPercentage| length.to_length().is_some_and(|l| l.px() == 0.0);
+    let is_rtl = style.clone_direction() == Direction::Rtl;
+    let (padding, margin, border) = (style.get_padding(), style.get_margin(), style.get_border());
+    let (padding, margin, width, border_style) = if at_start != is_rtl {
+        (
+            &padding.padding_left,
+            &margin.margin_left,
+            &border.border_left_width,
+            border.border_left_style,
+        )
+    } else {
+        (
+            &padding.padding_right,
+            &margin.margin_right,
+            &border.border_right_width,
+            border.border_right_style,
+        )
+    };
+    !is_zero(&padding.0)
+        || matches!(margin, Margin::LengthPercentage(length) if !is_zero(length))
+        || border_width(width, border_style) != 0.0
+}
+
 fn is_display_contents(node: &Node) -> bool {
     node.display_style()
         .is_some_and(|display| display.inside() == DisplayInside::Contents)
@@ -127,7 +172,20 @@ impl TextLayout {
         let scale = self.layout.scale();
         if !self.boxed_spans.is_empty() {
             let edges = self.boxed_spans.iter().filter_map(|span| {
-                let sides = Sides::of(&*nodes.get(span.node_id)?.primary_styles()?, width);
+                let style = nodes.get(span.node_id)?.primary_styles()?;
+                let mut sides = Sides::of(&style, width);
+                let is_rtl = style.clone_direction() == Direction::Rtl;
+                let (has_left, has_right) = if is_rtl {
+                    (span.ends, span.starts)
+                } else {
+                    (span.starts, span.ends)
+                };
+                if !has_left {
+                    sides.clear_left();
+                }
+                if !has_right {
+                    sides.clear_right();
+                }
                 Some(SpanEdges {
                     brush: TextBrush { id: span.node_id },
                     left: (sides.margin.left + sides.border.left + sides.padding.left) * scale,
@@ -271,15 +329,20 @@ impl Node {
             };
             let mut sides = Sides::of(&style, width);
             let edges = layout.edged_spans().iter().find(|s| s.brush.id == node_id);
-            if !edges.is_some_and(|edges| on_line(edges.left)) {
-                sides.margin.left = 0.0;
-                sides.border.left = 0.0;
-                sides.padding.left = 0.0;
+            let boxed = (text_layout.boxed_spans.iter()).find(|span| span.node_id == node_id);
+            let is_rtl = style.clone_direction() == Direction::Rtl;
+            let (has_left, has_right) = boxed.map_or((true, true), |span| {
+                if is_rtl {
+                    (span.ends, span.starts)
+                } else {
+                    (span.starts, span.ends)
+                }
+            });
+            if !has_left || !edges.is_some_and(|edges| on_line(edges.left)) {
+                sides.clear_left();
             }
-            if !edges.is_some_and(|edges| on_line(edges.right)) {
-                sides.margin.right = 0.0;
-                sides.border.right = 0.0;
-                sides.padding.right = 0.0;
+            if !has_right || !edges.is_some_and(|edges| on_line(edges.right)) {
+                sides.clear_right();
             }
 
             // The content area is as high as the element's own font, whatever is inside

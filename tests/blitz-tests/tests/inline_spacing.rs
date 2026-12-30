@@ -170,3 +170,85 @@ fn fallback_characters_have_whole_pixel_widths() {
         assert_eq!(width("#c"), width("#d"));
     }
 }
+
+#[test]
+fn a_checkbox_stands_on_the_baseline_with_its_margin_below() {
+    assert_rects(
+        "<div style='font-size:16px'><p id=p style='margin:0'><input id=c type=checkbox> x</p>\
+         <p id=q style='margin:0'><input id=r type=radio checked> x</p></div>",
+        &[
+            ("#p", &[(0.0, 0.0, 800.0, 21.0)]),
+            ("#c", &[(4.0, 3.0, 13.0, 13.0)]),
+            ("#q", &[(0.0, 21.0, 800.0, 21.0)]),
+            ("#r", &[(5.0, 24.0, 13.0, 13.0)]),
+        ],
+    );
+}
+
+#[test]
+fn text_is_as_wide_as_with_font_sizes_in_64ths_of_a_pixel() {
+    // FreeType has no sizes in between, so that text with other ones is a little narrower
+    assert_rects(
+        "<b id=a style='font-size:11pt'>The quick brown fox jumps over the lazy dog and runs away again</b><br>\
+         <b id=b style='font-size:13.33px'>The quick brown fox jumps over the lazy dog and runs away again</b>",
+        &[
+            ("#a", &[(0.0, 2.0, 461.77, 16.0)]),
+            ("#b", &[(0.0, 23.0, 419.92, 15.0)]),
+        ],
+    );
+}
+
+#[test]
+fn percentages_of_all_sides_of_an_inline_block_are_of_the_width() {
+    assert_rects(
+        "<div style='width:200px;height:400px'><span id=a style='display:inline-block;padding:10% 5%;margin-top:5%'>x</span></div>",
+        &[("#a", &[(0.0, 10.0, 27.0, 60.0)])],
+    );
+}
+
+#[test]
+fn break_all_keeps_punctuation_with_the_text_before_it() {
+    assert_rects(
+        "<div style='width:46px;word-break:break-all'><span id=a>ab-cd|ef+12.5%</span></div>",
+        &[(
+            "#a",
+            &[
+                (0.0, 2.0, 38.67, 16.0),
+                (0.0, 22.0, 39.33, 16.0),
+                (0.0, 42.0, 20.23, 16.0),
+            ],
+        )],
+    );
+    assert_rects(
+        "<div style='width:1px;word-break:break-all'><span id=a>a-b|c+1)$2.5</span></div>",
+        &[(
+            "#a",
+            &[
+                (0.0, 2.0, 7.8, 16.0),
+                (0.0, 22.0, 4.67, 16.0),
+                (0.0, 42.0, 7.8, 16.0),
+                (0.0, 62.0, 3.64, 16.0),
+                (0.0, 82.0, 7.0, 16.0),
+                (0.0, 102.0, 8.19, 16.0),
+                (0.0, 122.0, 12.45, 16.0),
+                (0.0, 142.0, 19.47, 16.0),
+                (0.0, 162.0, 7.8, 16.0),
+            ],
+        )],
+    );
+    // Next to a part with other rules
+    assert_rects(
+        "<div style='width:1px'><span id=b>a-b|c</span> <span id=a style='word-break:break-all'>a-b</span></div>",
+        &[
+            ("#b", &[(0.0, 2.0, 12.45, 16.0), (0.0, 22.0, 18.44, 16.0)]),
+            (
+                "#a",
+                &[
+                    (0.0, 42.0, 7.8, 16.0),
+                    (0.0, 62.0, 4.67, 16.0),
+                    (0.0, 82.0, 7.8, 16.0),
+                ],
+            ),
+        ],
+    );
+}

@@ -2,10 +2,11 @@ use anyrender::filters::{Filter, FilterEffect};
 use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush, util::ToColorColor};
-use kurbo::{Affine, BezPath, Cap, Circle, Rect, Stroke, Vec2};
+use kurbo::{Affine, BezPath, Cap, Circle, PathEl, Point, Rect, Shape, Stroke, Vec2};
 use parley::Line;
 use peniko::{Fill, Mix};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use style::properties::generated::longhands::text_decoration_style::computed_value::T as TextDecorationStyle;
 use style::values::computed::{
@@ -325,6 +326,7 @@ fn draw_decoration_line<S: PaintScene>(
     deco_style: TextDecorationStyle,
     inset_start: f64,
     inset_end: f64,
+    gaps: &[Range<f64>],
 ) {
     // Inset the line from the box's start/end edges (assumes LTR: start is the left edge).
     // Negative insets extend the line past the text.
@@ -343,29 +345,48 @@ fn draw_decoration_line<S: PaintScene>(
         if axis_aligned {
             let snapped_device_y = (d * line_y_top + f).round();
             let snapped_y = (snapped_device_y - f) / d;
-            let rect = Rect::new(x, snapped_y, x + w, snapped_y + size);
-            scene.fill(
-                Fill::NonZero,
-                transform,
-                brush,
-                None,
-                &rect,
-                AntiAliasing::Enabled,
-            );
+            for part in parts_between(x..x + w, gaps) {
+                let rect = Rect::new(part.start, snapped_y, part.end, snapped_y + size);
+                scene.fill(
+                    Fill::NonZero,
+                    transform,
+                    brush,
+                    None,
+                    &rect,
+                    AntiAliasing::Enabled,
+                );
+            }
         } else {
             let butt_stroke = Stroke::new(size).with_caps(Cap::Butt);
             let cy = line_y_top + size / 2.0;
-            let line = kurbo::Line::new((x, cy), (x + w, cy));
-            scene.stroke(
-                &butt_stroke,
-                transform,
-                brush,
-                None,
-                &line,
-                AntiAliasing::Enabled,
-            );
+            for part in parts_between(x..x + w, gaps) {
+                let line = kurbo::Line::new((part.start, cy), (part.end, cy));
+                scene.stroke(
+                    &butt_stroke,
+                    transform,
+                    brush,
+                    None,
+                    &line,
+                    AntiAliasing::Enabled,
+                );
+            }
         }
     };
+
+    // The dots and dashes stay where they are, and what is in a gap is cut off
+    let is_clipped = !gaps.is_empty()
+        && matches!(
+            deco_style,
+            TextDecorationStyle::Dotted | TextDecorationStyle::Dashed
+        );
+    if is_clipped {
+        let mut parts = BezPath::new();
+        for part in parts_between(x..x + w, gaps) {
+            let rect = Rect::new(part.start, y_top - size, part.end, y_top + 2.0 * size);
+            parts.extend(rect.path_elements(0.1));
+        }
+        scene.push_clip_layer(Fill::NonZero, transform, &parts);
+    }
 
     match deco_style {
         TextDecorationStyle::None => {
@@ -466,6 +487,180 @@ fn draw_decoration_line<S: PaintScene>(
             );
         }
     }
+    if is_clipped {
+        scene.pop_layer();
+    }
+}
+
+/// The parts of `whole` outside of `gaps`, which are in order
+fn parts_between(whole: Range<f64>, gaps: &[Range<f64>]) -> impl Iterator<Item = Range<f64>> {
+    let starts = std::iter::once(whole.start).chain(gaps.iter().map(|gap| gap.end));
+    let ends = (gaps.iter().map(|gap| gap.start)).chain(std::iter::once(whole.end));
+    starts
+        .zip(ends)
+        .map(move |(start, end)| start.max(whole.start)..end.min(whole.end))
+        .filter(|part| part.start < part.end)
+}
+
+/// Where an underline in `band` (from top to bottom) is interrupted, because glyphs of the line
+/// reach into it: `text-decoration-skip-ink: auto`. `margin` is kept free on both sides of a glyph.
+fn ink_gaps(
+    line: &Line<'_, TextBrush>,
+    extent: Range<f64>,
+    band: Range<f64>,
+    margin: f64,
+    transform: Affine,
+) -> Vec<Range<f64>> {
+    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+    use skrifa::outline::DrawSettings;
+    use skrifa::{FontRef, GlyphId, MetadataProvider as _};
+
+    // Whatever the thickness, as in Chrome
+    const MAX_MARGIN: f64 = 13.0;
+    // Ideographs reach below the baseline everywhere, so that there would be little line left
+    const EXEMPT: [[u8; 4]; 4] = [*b"Hani", *b"Hira", *b"Kana", *b"Bopo"];
+
+    let margin = margin.min(MAX_MARGIN);
+    let mut gaps: Vec<Range<f64>> = Vec::new();
+    for glyph_run in glyph_runs(line) {
+        let run = glyph_run.run();
+        let rect = glyph_run_rect(&glyph_run);
+        let size = run.font_size();
+        if rect.x1 <= extent.start || rect.x0 >= extent.end || size <= 0.0 {
+            continue;
+        }
+        if EXEMPT.contains(&run.script().to_bytes()) {
+            continue;
+        }
+        let font = run.font();
+        let Ok(font) = FontRef::from_index(font.data.as_ref(), font.index) else {
+            continue;
+        };
+        let coords: Vec<NormalizedCoord> = bytemuck::cast_slice::<_, i16>(run.normalized_coords())
+            .iter()
+            .map(|coord| NormalizedCoord::from_bits(*coord))
+            .collect();
+        let location = LocationRef::new(&coords);
+        let metrics = font.glyph_metrics(Size::new(size), location);
+        let outlines = font.outline_glyphs();
+        let skew = (run.synthesis().skew()).map_or(0.0, |angle| angle.to_radians().tan() as f64);
+
+        for glyph in glyph_run.positioned_glyphs() {
+            let id = GlyphId::new(glyph.id);
+            // In the coordinates of the glyph, which go up
+            let bottom = glyph.y as f64 - band.end;
+            let top = glyph.y as f64 - band.start;
+            let is_outside = (metrics.bounds(id))
+                .is_some_and(|b| b.y_min as f64 >= top || b.y_max as f64 <= bottom);
+            if is_outside {
+                continue;
+            }
+            let Some(outline) = outlines.get(id) else {
+                continue;
+            };
+            let mut path = OutlinePath(BezPath::new());
+            let settings = DrawSettings::unhinted(Size::new(size), location);
+            if outline.draw(settings, &mut path).is_err() {
+                continue;
+            }
+            if let Some(ink) = ink_in_band(&path.0, bottom..top, skew) {
+                let x = glyph.x as f64;
+                gaps.push(x + ink.start - margin..x + ink.end + margin);
+            }
+        }
+    }
+
+    // On whole device pixels, like the line itself
+    let [a, b, c, _, e, _] = transform.as_coeffs();
+    if b == 0.0 && c == 0.0 && a > 0.0 {
+        let snap = |x: f64| ((a * x + e).round() - e) / a;
+        for gap in &mut gaps {
+            *gap = snap(gap.start)..snap(gap.end);
+        }
+    }
+    gaps.sort_by(|a, b| a.start.total_cmp(&b.start));
+    gaps.dedup_by(|next, gap| {
+        let overlaps = next.start <= gap.end;
+        if overlaps {
+            gap.end = gap.end.max(next.end);
+        }
+        overlaps
+    });
+    gaps
+}
+
+/// From where to where the outline of a glyph is within `band`
+fn ink_in_band(path: &BezPath, band: Range<f64>, skew: f64) -> Option<Range<f64>> {
+    let mut ink = f64::INFINITY..f64::NEG_INFINITY;
+    let mut start = Point::ZERO;
+    let mut last = Point::ZERO;
+    let mut add_line = |a: Point, b: Point| {
+        let (low, high) = if a.y <= b.y { (a, b) } else { (b, a) };
+        if high.y <= band.start || low.y >= band.end {
+            return;
+        }
+        for y in [low.y.max(band.start), high.y.min(band.end)] {
+            let t = if high.y > low.y {
+                (y - low.y) / (high.y - low.y)
+            } else {
+                0.0
+            };
+            let points = if high.y > low.y {
+                [low.lerp(high, t).x; 2]
+            } else {
+                [low.x, high.x]
+            };
+            for x in points {
+                ink.start = ink.start.min(x + y * skew);
+                ink.end = ink.end.max(x + y * skew);
+            }
+        }
+    };
+    kurbo::flatten(path, 0.1, |element| match element {
+        PathEl::MoveTo(point) => {
+            start = point;
+            last = point;
+        }
+        PathEl::LineTo(point) => {
+            add_line(last, point);
+            last = point;
+        }
+        PathEl::ClosePath => {
+            add_line(last, start);
+            last = start;
+        }
+        PathEl::QuadTo(..) | PathEl::CurveTo(..) => {}
+    });
+    (ink.start <= ink.end).then_some(ink)
+}
+
+/// Collects the outline of a glyph
+struct OutlinePath(BezPath);
+
+impl skrifa::outline::OutlinePen for OutlinePath {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to((x as f64, y as f64));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to((x as f64, y as f64));
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0.quad_to((cx as f64, cy as f64), (x as f64, y as f64));
+    }
+
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.0.curve_to(
+            (ax as f64, ay as f64),
+            (bx as f64, by as f64),
+            (x as f64, y as f64),
+        );
+    }
+
+    fn close(&mut self) {
+        self.0.close_path();
+    }
 }
 
 /// Paint the decorations accumulated for one line, one line per decorating box.
@@ -481,7 +676,7 @@ pub(crate) fn flush_line_decorations(
     deco_boxes: &[LineDecoration],
     win_ascent_ratios: &mut WinAscentCache,
     inline_root_id: NodeId,
-    line_baseline: f32,
+    line: &Line<'_, TextBrush>,
     shadow: Option<(&ResolvedTextShadow, Rect)>,
 ) {
     let TextPaintOptions {
@@ -516,7 +711,7 @@ pub(crate) fn flush_line_decorations(
                 // decoration is positioned from the decorating box's own baseline. For the
                 // inline root that is the line's baseline.
                 if acc.node_id == inline_root_id {
-                    geom.baseline = line_baseline;
+                    geom.baseline = line.metrics().baseline;
                 }
                 geom
             }
@@ -588,6 +783,31 @@ pub(crate) fn flush_line_decorations(
             };
             let offset = base_offset - extra_underline_offset as f32;
 
+            let top = (geom.baseline - offset) as f64;
+            let gaps = match deco.style {
+                TextDecorationStyle::None | TextDecorationStyle::Wavy => Vec::new(),
+                TextDecorationStyle::Double => {
+                    let bottom = top + 2.0 * size as f64 + scale;
+                    ink_gaps(
+                        line,
+                        acc.min_x..acc.max_x,
+                        top..bottom,
+                        size as f64,
+                        transform,
+                    )
+                }
+                _ => {
+                    let bottom = top + size as f64;
+                    ink_gaps(
+                        line,
+                        acc.min_x..acc.max_x,
+                        top..bottom,
+                        size as f64,
+                        transform,
+                    )
+                }
+            };
+
             // A `double` underline extends downward, away from the text.
             draw_decoration_line(
                 scene,
@@ -603,6 +823,7 @@ pub(crate) fn flush_line_decorations(
                 deco.style,
                 inset_start,
                 inset_end,
+                &gaps,
             );
         }
         if deco.line.contains(TextDecorationLine::OVERLINE) {
@@ -639,6 +860,7 @@ pub(crate) fn flush_line_decorations(
                 deco.style,
                 inset_start,
                 inset_end,
+                &[],
             );
         }
         if deco.line.contains(TextDecorationLine::LINE_THROUGH) {
@@ -671,6 +893,7 @@ pub(crate) fn flush_line_decorations(
                 deco.style,
                 inset_start,
                 inset_end,
+                &[],
             );
         }
         if clip.is_some() {
@@ -699,7 +922,6 @@ pub(crate) fn draw_line_text_shadows(
     inline_root_id: NodeId,
 ) {
     let line_metrics = line.metrics();
-    let line_baseline = line_metrics.baseline;
     let line_height = (line_metrics.block_max_coord - line_metrics.block_min_coord) as f64;
 
     let mut start = 0;
@@ -778,7 +1000,7 @@ pub(crate) fn draw_line_text_shadows(
                     deco_boxes,
                     win_ascent_ratios,
                     inline_root_id,
-                    line_baseline,
+                    line,
                     Some((shadow, deco_clip)),
                 );
             }

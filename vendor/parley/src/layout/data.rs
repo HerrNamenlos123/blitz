@@ -245,6 +245,8 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) has_tabs: bool,
     /// Whether any run has [`RunData::whole_advances`].
     pub(crate) has_whole_advances: bool,
+    /// How much wider than the available width a line can be without wrapping.
+    pub(crate) fit_tolerance: f32,
     /// Per style, the distance of tab stops. Empty for the default.
     pub(crate) tab_sizes: Vec<TabSize>,
 
@@ -309,6 +311,7 @@ impl<B: Brush> Default for LayoutData<B> {
             edged_spans: Vec::new(),
             has_tabs: false,
             has_whole_advances: false,
+            fit_tolerance: 0.0,
             tab_sizes: Vec::new(),
         }
     }
@@ -331,6 +334,7 @@ impl<B: Brush> LayoutData<B> {
         self.edged_spans.clear();
         self.has_tabs = false;
         self.has_whole_advances = false;
+        self.fit_tolerance = 0.0;
         self.tab_sizes.clear();
         self.styles.clear();
         self.style_metrics.clear();

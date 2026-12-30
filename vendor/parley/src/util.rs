@@ -77,3 +77,22 @@ impl BoundingBox {
         )
     }
 }
+
+/// The size glyphs are drawn and measured at for a font size, both in device pixels.
+///
+/// Where browsers use FreeType they give it the size in units of 1/64 pixel, rounded down. Text in
+/// sizes like 11pt (14.667 pixels) is a little narrower for it, enough for a line to hold one more
+/// word.
+pub(crate) fn used_font_size(font_size: f32) -> f32 {
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "android"
+    )) {
+        // At least 1/64, as a font size other than zero has to stay visible
+        let rounded = (font_size * 64.) as i32 as f32 / 64.;
+        if rounded > 0. { rounded } else { font_size }
+    } else {
+        font_size
+    }
+}

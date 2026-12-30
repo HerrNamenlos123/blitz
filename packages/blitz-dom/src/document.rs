@@ -419,6 +419,8 @@ pub struct BaseDocument {
     pub(crate) has_changes: bool,
     /// Set of changed nodes for updating the accessibility tree
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
+    /// Tables whose collapsed borders are resolved once all boxes are constructed
+    pub(crate) deferred_collapsed_tables: Vec<NodeId>,
 
     /// Nodes that contain custom widgets
     #[cfg(feature = "custom-widget")]
@@ -624,6 +626,7 @@ impl BaseDocument {
 
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
+            deferred_collapsed_tables: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             responsive_images: HashMap::new(),
@@ -4336,13 +4339,13 @@ mod picture_display_tests {
 }
 
 #[cfg(test)]
-mod inline_with_only_block_children_tests {
+mod split_inline_tests {
     use super::*;
     use crate::qual_name;
     use blitz_traits::shell::ColorScheme;
 
     #[test]
-    fn inline_with_only_block_children_is_detected() {
+    fn split_inline_is_detected() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4417,21 +4420,19 @@ mod inline_with_only_block_children_tests {
         drop(mutator);
 
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[inline_with_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_whitespace_and_block].is_inline_with_only_block_children());
-        assert!(!doc.nodes[inline_with_text_and_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_nested_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_comment_and_block].is_inline_with_only_block_children());
-        assert!(
-            !doc.nodes[inline_with_contents_text_and_block].is_inline_with_only_block_children()
-        );
-        assert!(!doc.nodes[inline_with_text].is_inline_with_only_block_children());
-        assert!(!doc.nodes[empty_inline].is_inline_with_only_block_children());
-        assert!(!doc.nodes[block_with_block].is_inline_with_only_block_children());
+        assert!(doc.nodes[inline_with_block].is_split_inline());
+        assert!(doc.nodes[inline_with_whitespace_and_block].is_split_inline());
+        assert!(doc.nodes[inline_with_text_and_block].is_split_inline());
+        assert!(doc.nodes[inline_with_nested_block].is_split_inline());
+        assert!(doc.nodes[inline_with_comment_and_block].is_split_inline());
+        assert!(doc.nodes[inline_with_contents_text_and_block].is_split_inline());
+        assert!(!doc.nodes[inline_with_text].is_split_inline());
+        assert!(!doc.nodes[empty_inline].is_split_inline());
+        assert!(!doc.nodes[block_with_block].is_split_inline());
     }
 
     #[test]
-    fn inline_with_only_block_children_follows_child_edits() {
+    fn split_inline_follows_child_edits() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4449,28 +4450,26 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(body, &[span]);
         let text = mutator.create_text_node("text");
         mutator.append_children(span, &[text]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+        assert!(!doc.nodes[span].is_split_inline());
+
+        let mut mutator = doc.mutate();
         let block_child = mutator.create_element(qual_name!("div"), vec![]);
         mutator.append_children(span, &[block_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(doc.nodes[span].is_split_inline());
 
         let mut mutator = doc.mutate();
-        mutator.remove_and_drop_node(text);
+        mutator.remove_and_drop_node(block_child);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
-
-        let mut mutator = doc.mutate();
-        let inline_child = mutator.create_element(qual_name!("span"), vec![]);
-        mutator.append_children(span, &[inline_child]);
-        drop(mutator);
-        doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!doc.nodes[span].is_split_inline());
     }
 
     #[test]
-    fn inline_with_only_block_children_follows_text_edits() {
+    fn split_inline_follows_text_edits() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4492,17 +4491,26 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(span, &[block_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
+        let boxes = |doc: &BaseDocument| {
+            doc.nodes[span]
+                .layout_children
+                .borrow()
+                .as_ref()
+                .map(|c| c.len())
+        };
+        assert!(doc.nodes[span].is_split_inline());
+        assert_eq!(boxes(&doc), Some(1));
 
         let mut mutator = doc.mutate();
         mutator.append_text_to_node(whitespace, "x").unwrap();
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(doc.nodes[span].is_split_inline());
+        assert_eq!(boxes(&doc), Some(2));
     }
 
     #[test]
-    fn inline_with_only_block_children_follows_contents_descendant_edits() {
+    fn split_inline_follows_contents_descendant_edits() {
         let mut doc = BaseDocument::new(DocumentConfig {
             viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
             ..Default::default()
@@ -4520,20 +4528,18 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(body, &[span]);
         let contents = mutator.create_element(qual_name!("b"), vec![]);
         mutator.append_children(span, &[contents]);
-        let block_in_contents = mutator.create_element(qual_name!("div"), vec![]);
-        mutator.append_children(contents, &[block_in_contents]);
-        let block_child = mutator.create_element(qual_name!("div"), vec![]);
-        mutator.append_children(span, &[block_child]);
-        drop(mutator);
-        doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
-
-        let mut mutator = doc.mutate();
         let text = mutator.create_text_node("text");
         mutator.append_children(contents, &[text]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!doc.nodes[span].is_split_inline());
+
+        let mut mutator = doc.mutate();
+        let block = mutator.create_element(qual_name!("div"), vec![]);
+        mutator.append_children(contents, &[block]);
+        drop(mutator);
+        doc.resolve_at_frame_time();
+        assert!(doc.nodes[span].is_split_inline());
     }
 }
 

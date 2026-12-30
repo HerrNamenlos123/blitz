@@ -119,13 +119,13 @@ struct PendingFloat {
 
 /// Tolerance (in CSS px) for content fitting into a slot
 #[cfg(feature = "floats")]
-const FIT_TOLERANCE: f32 = 0.001;
+const FIT_TOLERANCE: f32 = 1.0 / 64.0;
 
 /// Lay out the next line into `slot` (content-box relative, in CSS px)
 #[cfg(feature = "floats")]
-fn set_line_slot(state: &mut BreakerState, slot: &ContentSlot, scale: f32, slack: f32) {
+fn set_line_slot(state: &mut BreakerState, slot: &ContentSlot, scale: f32) {
     // With huge insets, f32 rounding can make the slot slightly wider than the layout
-    let max_advance = (slot.width * scale + slack).min(state.layout_max_advance());
+    let max_advance = (slot.width * scale).min(state.layout_max_advance());
     state.set_line_max_advance(max_advance);
     state.set_line_x(slot.x * scale);
     state.set_line_y((slot.y * scale) as f64);
@@ -664,8 +664,10 @@ impl LayoutPassState<'_> {
                 // and a min-content or max-content constraint. So if we want to compute both widths in one pass then
                 // we need to store both a min-content and max-content size on each box.
                 let content_sizes = inline_layout.layout.calculate_content_widths();
-                let min_content_width = content_sizes.min / scale;
-                let max_content_width = content_sizes.max / scale;
+                // Up to the next 1/64 pixel, as in browsers
+                let snap = |width: f32| (width / scale * 64.0).ceil() / 64.0;
+                let min_content_width = snap(content_sizes.min);
+                let max_content_width = snap(content_sizes.max);
 
                 #[cfg(feature = "floats")]
                 let float_width = match available_space.width {
@@ -828,23 +830,13 @@ impl LayoutPassState<'_> {
             .set_text_indent(resolved_text_indent * scale, indent_options);
         inline_layout.set_inline_spacing(&self.nodes, width.max(0.0));
 
-        // Content sized to fit exactly (e.g. shrink-to-fit) can end up a few ulps wider than
-        // `width`: the width goes through round trips in CSS px, and the line breaker sums
-        // advances in a different order to `calculate_content_widths`. Give the line breaker a
-        // few ulps of slack in that case so that the content doesn't wrap.
-        let device_width = width * scale;
-        let max_advance = {
-            let max_content_width = inline_layout.layout.calculate_content_widths().max;
-            let fit_width = device_width.max(max_content_width);
-            let rounding_error = (fit_width + pbw * scale).abs() * 8.0 * f32::EPSILON;
-            if (max_content_width - device_width).abs() <= rounding_error {
-                fit_width + rounding_error
-            } else {
-                device_width
-            }
-        };
-        #[cfg(feature = "floats")]
-        let slack = max_advance - device_width;
+        // Content sized to fit exactly (e.g. shrink-to-fit, or a table column as wide as its longest
+        // word) can end up a little wider than `width`: the width goes through round trips in CSS
+        // px and is divided among table columns, and the line breaker sums advances in a different
+        // order to `calculate_content_widths`. Browsers calculate in units of 1/64 pixel, where the
+        // two are equal, so let a line be wider by that much.
+        let max_advance = width * scale;
+        inline_layout.layout.set_fit_tolerance(scale / 64.0);
 
         let (alignment, last_line_alignment) = self.nodes[node_id]
             .primary_styles()
@@ -893,7 +885,7 @@ impl LayoutPassState<'_> {
             let mut pending_floats: Vec<PendingFloat> = Vec::new();
             let state = breaker.state_mut();
             state.set_layout_max_advance(max_advance);
-            set_line_slot(state, &line_slot, scale, slack);
+            set_line_slot(state, &line_slot, scale);
 
             // The state at the start of the current line, which is reverted to when the line
             // needs to be retried lower down (or narrower) to avoid floats.
@@ -918,7 +910,7 @@ impl LayoutPassState<'_> {
                             line_slot = retry_slot;
                             has_active_floats = line_slot.segment_id.is_some();
                             breaker.revert_to(saved_state);
-                            set_line_slot(breaker.state_mut(), &line_slot, scale, slack);
+                            set_line_slot(breaker.state_mut(), &line_slot, scale);
                             line_start_state = has_active_floats.then(|| breaker.state().clone());
                             continue;
                         }
@@ -947,7 +939,7 @@ impl LayoutPassState<'_> {
                             line_slot =
                                 block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
                             has_active_floats = line_slot.segment_id.is_some();
-                            set_line_slot(state, &line_slot, scale, slack);
+                            set_line_slot(state, &line_slot, scale);
                         } else {
                             state.set_line_x(0.0);
                             state.set_line_max_advance(max_advance);
@@ -1018,7 +1010,7 @@ impl LayoutPassState<'_> {
                             line_slot =
                                 block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
                             has_active_floats = line_slot.segment_id.is_some();
-                            set_line_slot(state, &line_slot, scale, slack);
+                            set_line_slot(state, &line_slot, scale);
 
                             // The float can't be unplaced, so the line can only still be
                             // retried if it has no content before the float (the retry then
@@ -1160,13 +1152,13 @@ impl LayoutPassState<'_> {
                         let style = self.child_layout_style(node);
                         let padding = style
                             .padding()
-                            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                            .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                         let border = style
                             .border()
-                            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                            .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                         let margin = style
                             .margin()
-                            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                            .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
 
                         let position = style.position();
 
@@ -1251,13 +1243,13 @@ impl LayoutPassState<'_> {
                 if inline_box.kind == InlineLayoutBoxKind::Floated {
                     let padding = style
                         .padding()
-                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                        .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                     let border = style
                         .border()
-                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                        .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                     let margin = style
                         .margin()
-                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                        .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                     drop(style);
                     let layout = self.nodes[inline_box.node_id].unrounded_layout_mut();
                     layout.padding = padding;

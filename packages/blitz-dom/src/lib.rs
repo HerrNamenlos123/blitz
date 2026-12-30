@@ -93,7 +93,8 @@ pub use crate::layout::inline::InlineSpanFragment;
 pub use crate::layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_child_position};
 pub use crate::layout::replaced::IntrinsicSizes;
 pub use crate::layout::table::{
-    TableCell, TableContext, TableLayoutInfo, TableRow, table_box_insets, table_layout_info,
+    CollapsedBorder, CollapsedBorders, TableCell, TableContext, TableLayoutInfo, TableRow,
+    collapsed_border_lines, table_box_insets, table_layout_info,
 };
 #[cfg(feature = "custom-widget")]
 pub use crate::node::Widget;

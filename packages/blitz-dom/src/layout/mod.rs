@@ -410,8 +410,8 @@ impl LayoutPassState<'_> {
                         Some("hidden") => {
                             return taffy::LayoutOutput::HIDDEN;
                         }
-                        Some("checkbox") => {
-                            return compute_leaf_layout(
+                        Some("checkbox" | "radio") => {
+                            let mut output = compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
                                 resolve_calc_value,
@@ -432,6 +432,13 @@ impl LayoutPassState<'_> {
                                     }
                                 },
                             );
+                            // The bottom of the border box is on the baseline, as in Chrome
+                            let bottom = Some(output.size.height);
+                            output.baselines = taffy::Baselines {
+                                first: bottom,
+                                last: bottom,
+                            };
+                            return output;
                         }
                         None
                         | Some(

@@ -113,6 +113,11 @@ impl<'a, B: Brush> Run<'a, B> {
             .unwrap_or(&[])
     }
 
+    /// The script the run was shaped with.
+    pub fn script(&self) -> parlance::Script {
+        self.shaped.script
+    }
+
     /// Returns metrics for the run.
     pub fn font_metrics(&self) -> &'a FontMetrics {
         &self.shaped.font_metrics

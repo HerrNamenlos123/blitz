@@ -22,6 +22,7 @@ use stylo_taffy::CopyStyleGetters;
 
 use crate::{
     NodeData, QuirksMode,
+    layout::construct::needs_line,
     layout::inline::BoxedSpan,
     layout::inline::spans::has_box_sides,
     layout::list::BULLET_FONT_FAMILY,
@@ -29,7 +30,7 @@ use crate::{
     layout::replaced::is_inline_box_element,
     node::{
         InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition, Marker,
-        TextBrush, TextLayout,
+        NodeFlags, TextBrush, TextLayout,
     },
     text::parley::stylo_to_parley,
 };
@@ -37,33 +38,110 @@ use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
 
 type Builder<'a> = InlineBuilder<'a, TextBrush>;
 
-#[inline]
-fn uses_unrestricted_line_break(style: &parley::TextStyle<'_, '_, TextBrush>) -> bool {
-    matches!(style.word_break, parley::WordBreak::BreakAll)
-        || matches!(style.line_break, parley::LineBreak::Anywhere)
+/// Which characters a line of text can break between, apart from the emergency breaks
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineBreaks {
+    /// Between words, as Chromium finds them
+    Words,
+    /// `word-break: break-all`, as in Chromium
+    BreakAll,
+    /// `line-break: anywhere`
+    Anywhere,
 }
 
+impl LineBreaks {
+    fn of(style: &parley::TextStyle<'_, '_, TextBrush>) -> Self {
+        if matches!(style.line_break, parley::LineBreak::Anywhere) {
+            Self::Anywhere
+        } else if matches!(style.word_break, parley::WordBreak::BreakAll) {
+            Self::BreakAll
+        } else {
+            Self::Words
+        }
+    }
+
+    fn line_break_override(self) -> Option<&'static parley::LineBreakOverrideFn> {
+        match self {
+            Self::Words => Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE),
+            Self::BreakAll => Some(BREAK_ALL_OVERRIDE),
+            Self::Anywhere => None,
+        }
+    }
+}
+
+static BREAK_ALL_OVERRIDE: &parley::LineBreakOverrideFn =
+    &(break_all_override as fn(LineBreakContext) -> Option<bool>);
+
+fn break_all_override(cx: LineBreakContext) -> Option<bool> {
+    let LineBreakContext { before, after, .. } = cx;
+    if before == ' ' && after != ' ' {
+        return Some(true);
+    }
+    if !before.is_ascii() && before.is_alphanumeric() && matches!(after, '-' | '|') {
+        return Some(true);
+    }
+    BREAK_ALL_TABLE.lookup(before, after)
+}
+
+/// Where a line can break between ASCII characters with `word-break: break-all`. It treats letters
+/// and digits like ideographs, and other characters are still kept together with them.
+static BREAK_ALL_TABLE: parley::AsciiLineBreakTable<9> = {
+    const fn row(
+        table: parley::AsciiLineBreakTableBuilder,
+        before: &[u8],
+        after: &[u8],
+        allow: bool,
+    ) -> parley::AsciiLineBreakTableBuilder {
+        let mut table = table;
+        let mut b = 0;
+        while b < before.len() {
+            let mut a = 0;
+            while a < after.len() {
+                let (before, after) = (before[b] as char, after[a] as char);
+                table = table.with_pairs(before..=before, after..=after, allow);
+                a += 1;
+            }
+            b += 1;
+        }
+        table
+    }
+    let table = parley::AsciiLineBreakTableBuilder::new()
+        .with_pairs('!'..='~', '!'..='~', true)
+        .with_pairs('!'..='~', '!'..='"', false)
+        .with_pairs('!'..='~', '%'..='%', false)
+        .with_pairs('!'..='~', '\''..='\'', false)
+        .with_pairs('!'..='~', ')'..=')', false)
+        .with_pairs('!'..='~', ','..=',', false)
+        .with_pairs('!'..='~', '.'..='/', false)
+        .with_pairs('!'..='~', ':'..=';', false)
+        .with_pairs('!'..='~', '?'..='?', false)
+        .with_pairs('!'..='~', ']'..=']', false)
+        .with_pairs('!'..='~', '}'..='}', false)
+        .with_pairs('"'..='"', '!'..='~', false)
+        .with_pairs('$'..='$', '!'..='~', false)
+        .with_pairs('\''..='(', '!'..='~', false)
+        .with_pairs('['..='\\', '!'..='~', false)
+        .with_pairs('{'..='{', '!'..='~', false);
+    let table = row(table, b"!%?$-\\", b"%", true);
+    let table = row(table, b"\"\\", b"(<[{", true);
+    let table = row(table, b"-", b"\"'", true);
+    let table = row(table, b",.:;-", b"$", false);
+    let table = row(table, b",.:;", b"\\", false);
+    table.build::<9>()
+};
+
+/// Collects how lines can break in each part of the text
 #[derive(Default)]
 struct LineBreakModeTracker {
-    saw_chromium: bool,
-    saw_unrestricted: bool,
-    unrestricted_ranges: Vec<Range<usize>>,
+    ranges: Vec<(Range<usize>, LineBreaks)>,
 }
 
 impl LineBreakModeTracker {
-    fn record_range(&mut self, start: usize, end: usize, unrestricted: bool) {
+    fn record_range(&mut self, start: usize, end: usize, mode: LineBreaks) {
         if end > start {
-            if unrestricted {
-                self.saw_unrestricted = true;
-                if let Some(last) = self.unrestricted_ranges.last_mut()
-                    && last.end == start
-                {
-                    last.end = end;
-                } else {
-                    self.unrestricted_ranges.push(start..end);
-                }
-            } else {
-                self.saw_chromium = true;
+            match self.ranges.last_mut() {
+                Some((range, last)) if *last == mode => range.end = end,
+                _ => self.ranges.push((start..end, mode)),
             }
         }
     }
@@ -73,12 +151,12 @@ impl LineBreakModeTracker {
         builder: &mut Builder<'_>,
         node_id: NodeId,
         text: &str,
-        unrestricted: bool,
+        line_breaks: LineBreaks,
     ) {
         let start = builder.text().len();
         builder.push_generated_text(node_id.as_u64(), text);
         let end = builder.text().len();
-        self.record_range(start, end, unrestricted);
+        self.record_range(start, end, line_breaks);
     }
 
     fn push_text(
@@ -86,47 +164,41 @@ impl LineBreakModeTracker {
         builder: &mut Builder<'_>,
         node_id: NodeId,
         text: &str,
-        unrestricted: bool,
+        line_breaks: LineBreaks,
     ) {
         let start = builder.text().len();
         builder.push_text(node_id.as_u64(), text);
         let end = builder.text().len();
-        self.record_range(start, end, unrestricted);
+        self.record_range(start, end, line_breaks);
     }
 }
 
-fn build_pair_chromium_flags(text: &str, unrestricted_ranges: &[Range<usize>]) -> Vec<bool> {
-    let mut flags = Vec::new();
-    let mut prev_char: Option<char> = None;
-    let mut prev_is_mandatory = false;
-    let mut range_idx = 0;
+/// The way lines can break for each pair of characters that a line break override is asked about:
+/// the one of the second character
+fn line_breaks_of_pairs(text: &str, ranges: &[(Range<usize>, LineBreaks)]) -> Vec<LineBreaks> {
+    let mut pairs = Vec::new();
+    let mut prev_is_mandatory = true;
+    let mut ranges = ranges.iter().peekable();
 
     for (byte_pos, ch) in text.char_indices() {
-        while unrestricted_ranges
-            .get(range_idx)
-            .is_some_and(|range| range.end <= byte_pos)
-        {
-            range_idx += 1;
-        }
-        let is_unrestricted = unrestricted_ranges
-            .get(range_idx)
-            .is_some_and(|range| range.contains(&byte_pos));
+        while ranges.next_if(|(range, _)| range.end <= byte_pos).is_some() {}
+        let mode = ranges
+            .peek()
+            .filter(|(range, _)| range.contains(&byte_pos))
+            .map_or(LineBreaks::Words, |(_, mode)| *mode);
 
         // UAX #14 mandatory line-break classes: LF, CR, BK (VT, FF, LS, PS), NL (NEL).
         let is_mandatory = matches!(
             ch,
             '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
         );
-
-        if !is_mandatory && !prev_is_mandatory && prev_char.is_some() {
-            flags.push(!is_unrestricted);
+        if !is_mandatory && !prev_is_mandatory {
+            pairs.push(mode);
         }
-
-        prev_char = Some(ch);
         prev_is_mandatory = is_mandatory;
     }
 
-    flags
+    pairs
 }
 
 /// Whether the element's own line height counts on each line it has content on, also without text
@@ -175,7 +247,7 @@ pub(crate) fn build_inline_layout_into(
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
         });
-    let root_unrestricted = uses_unrestricted_line_break(&parley_style);
+    let root_line_breaks = LineBreaks::of(&parley_style);
 
     // State only materialized when an inline formatting context mixes normal
     // Chromium ASCII line breaking with `word-break: break-all` or `line-break: anywhere` spans.
@@ -222,7 +294,7 @@ pub(crate) fn build_inline_layout_into(
                 &mut builder,
                 inline_context_root_node_id,
                 &format!("{char} "),
-                root_unrestricted,
+                root_line_breaks,
             ),
             Marker::Char(char) => {
                 builder.push_modified_span(
@@ -233,7 +305,7 @@ pub(crate) fn build_inline_layout_into(
                     &mut builder,
                     inline_context_root_node_id,
                     &format!("{char} "),
-                    root_unrestricted,
+                    root_line_breaks,
                 );
                 builder.pop_span();
             }
@@ -241,7 +313,7 @@ pub(crate) fn build_inline_layout_into(
                 &mut builder,
                 inline_context_root_node_id,
                 str,
-                root_unrestricted,
+                root_line_breaks,
             ),
         }
     };
@@ -252,6 +324,42 @@ pub(crate) fn build_inline_layout_into(
     let boxed_spans = &mut text_layout.boxed_spans;
     boxed_spans.clear();
 
+    // A piece of an inline element that is split by blocks is inside the element, and inside the ones
+    // around it that are split too. Outermost first.
+    let mut owners = Vec::new();
+    let mut starts = root_node.flags.contains(NodeFlags::HAS_SPLIT_START);
+    let mut ends = root_node.flags.contains(NodeFlags::HAS_SPLIT_END);
+    let mut owner = root_node.split_inline_owner();
+    while let Some(node) = owner {
+        owners.push((node, starts, ends));
+        owner = (node.parent)
+            .map(|id| &nodes[id])
+            .filter(|parent| parent.is_split_inline());
+        if let Some(parent) = owner {
+            starts &= parent.is_outermost_flow_child(node.id, true);
+            ends &= parent.is_outermost_flow_child(node.id, false);
+        }
+    }
+    let mut line_breaks = root_line_breaks;
+    for (node, starts, ends) in owners.iter().rev() {
+        let Some(style) = node.primary_styles() else {
+            continue;
+        };
+        if has_box_sides(&style) {
+            builder.push_shaping_split();
+            boxed_spans.push(BoxedSpan {
+                node_id: node.id,
+                text_index: builder.text().len(),
+                after_space: false,
+                starts: *starts,
+                ends: *ends,
+            });
+        }
+        let text_transform = stylo_to_parley::case_transform(&style);
+        let style = stylo_to_parley::style(node.id, &style);
+        line_breaks = LineBreaks::of(&style);
+        builder.push_span(style, text_transform);
+    }
     build_inline_children(
         &mut builder,
         boxes,
@@ -260,29 +368,33 @@ pub(crate) fn build_inline_layout_into(
         nodes,
         root_node,
         false,
-        root_unrestricted,
+        line_breaks,
     );
+    if boxes.is_empty() && builder.text().is_empty() && needs_line(root_node) {
+        // Something without a width, so that there is a line
+        builder.push_generated_text(inline_context_root_node_id.as_u64(), "\u{200b}");
+    }
+    for _ in &owners {
+        builder.pop_span();
+    }
 
-    // Apply Blink/WebKit-compatible ASCII line-breaking overrides unless unrestricted
-    // character/letter breaking (`word-break: break-all` or `line-break: anywhere`) is active,
-    // since Parley's `line_break_override` takes precedence over `BreakAll` and `Anywhere`.
-    if !line_break_tracker.saw_unrestricted {
-        builder.set_line_break_override(Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE));
-    } else if line_break_tracker.saw_chromium {
-        let flags =
-            build_pair_chromium_flags(builder.text(), &line_break_tracker.unrestricted_ranges);
-        let cursor = AtomicUsize::new(0);
-        let override_fn = mixed_override_fn.get_or_init(|| {
-            Box::new(move |cx: LineBreakContext| -> Option<bool> {
-                let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                if flags.get(idx).copied().unwrap_or(true) {
-                    (parley::CHROMIUM_LINE_BREAK_OVERRIDE)(cx)
-                } else {
-                    None
-                }
-            })
-        });
-        builder.set_line_break_override(Some(&**override_fn));
+    match line_break_tracker.ranges.as_slice() {
+        [] => builder.set_line_break_override(LineBreaks::Words.line_break_override()),
+        [(_, line_breaks)] => {
+            builder.set_line_break_override(line_breaks.line_break_override());
+        }
+        ranges => {
+            let pairs = line_breaks_of_pairs(builder.text(), ranges);
+            let cursor = AtomicUsize::new(0);
+            let override_fn = mixed_override_fn.get_or_init(|| {
+                Box::new(move |cx: LineBreakContext| -> Option<bool> {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let line_breaks = pairs.get(idx).copied().unwrap_or(LineBreaks::Words);
+                    line_breaks.line_break_override()?(cx)
+                })
+            });
+            builder.set_line_break_override(Some(&**override_fn));
+        }
     }
 
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
@@ -315,7 +427,7 @@ pub(crate) fn build_inline_layout_into(
         nodes: &crate::NodeTree,
         node: &crate::Node,
         use_layout_children: bool,
-        parent_unrestricted: bool,
+        parent_line_breaks: LineBreaks,
     ) {
         if let Some(before_id) = node.before() {
             build_inline_layout_recursive(
@@ -325,7 +437,7 @@ pub(crate) fn build_inline_layout_into(
                 line_break_tracker,
                 nodes,
                 before_id,
-                parent_unrestricted,
+                parent_line_breaks,
             );
         }
         // Use the layout children (not the DOM children) so that table parts wrapped in an
@@ -343,7 +455,7 @@ pub(crate) fn build_inline_layout_into(
                 line_break_tracker,
                 nodes,
                 child_id,
-                parent_unrestricted,
+                parent_line_breaks,
             );
         }
         if let Some(after_id) = node.after() {
@@ -354,7 +466,7 @@ pub(crate) fn build_inline_layout_into(
                 line_break_tracker,
                 nodes,
                 after_id,
-                parent_unrestricted,
+                parent_line_breaks,
             );
         }
     }
@@ -366,7 +478,7 @@ pub(crate) fn build_inline_layout_into(
         line_break_tracker: &mut LineBreakModeTracker,
         nodes: &crate::NodeTree,
         node_id: NodeId,
-        parent_unrestricted: bool,
+        parent_line_breaks: LineBreaks,
     ) {
         let node = &nodes[node_id];
 
@@ -416,7 +528,7 @@ pub(crate) fn build_inline_layout_into(
                             nodes,
                             node,
                             true,
-                            parent_unrestricted,
+                            parent_line_breaks,
                         );
                         builder.pop_span();
                     }
@@ -438,6 +550,8 @@ pub(crate) fn build_inline_layout_into(
                                 node_id,
                                 text_index: text.len(),
                                 after_space: builder.has_pending_whitespace(),
+                                starts: true,
+                                ends: true,
                             });
                         }
                         if node.before().is_some()
@@ -450,7 +564,7 @@ pub(crate) fn build_inline_layout_into(
                                     white_space_collapse: WhiteSpaceCollapse::Collapse,
                                     ..Default::default()
                                 });
-                            let span_unrestricted = uses_unrestricted_line_break(&style);
+                            let span_line_breaks = LineBreaks::of(&style);
                             builder.push_span(style, text_transform);
                             build_inline_children(
                                 builder,
@@ -460,7 +574,7 @@ pub(crate) fn build_inline_layout_into(
                                 nodes,
                                 node,
                                 true,
-                                span_unrestricted,
+                                span_line_breaks,
                             );
                             builder.pop_span();
                         }
@@ -510,7 +624,7 @@ pub(crate) fn build_inline_layout_into(
                 };
             }
             NodeData::Text(data) => {
-                line_break_tracker.push_text(builder, node_id, &data.content, parent_unrestricted)
+                line_break_tracker.push_text(builder, node_id, &data.content, parent_line_breaks)
             }
             NodeData::Comment { .. } => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

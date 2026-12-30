@@ -232,7 +232,7 @@ pub(crate) fn stroke_text<'a>(
             deco_boxes,
             win_ascent_ratios,
             inline_root_id,
-            line.metrics().baseline,
+            &line,
             None,
         );
         if let Some(composing) = composing {
@@ -243,7 +243,7 @@ pub(crate) fn stroke_text<'a>(
                 std::slice::from_ref(&composing),
                 win_ascent_ratios,
                 inline_root_id,
-                line.metrics().baseline,
+                &line,
                 None,
             );
         }

@@ -3,13 +3,18 @@
 //! columns and cells derived from the laid out tree, which painting uses for row/column
 //! backgrounds and collapsed borders.
 
+use std::collections::HashMap;
+use std::ops::Range;
+use stylo_taffy::CopyStyleGetters;
+
+use app_units::Au;
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
+use style::color::AbsoluteColor;
 use style::computed_values::border_collapse::T as BorderCollapse;
-use style::properties::style_structs::Border;
-use style::servo_arc::Arc as ServoArc;
+use style::computed_values::direction::T as Direction;
+use style::values::computed::BorderStyle;
 use style::values::computed::table::CaptionSide;
-use style::values::computed::{BorderStyle, Display};
 use style::values::specified::box_::DisplayInside;
 use taffy::TableRole;
 
@@ -20,12 +25,92 @@ use crate::BaseDocument;
 pub struct TableContext {
     /// The table's columns (`<col>` / `display: table-column` boxes), in grid order
     pub columns: Vec<TableColumn>,
-    pub border_collapse: BorderCollapse,
-    /// The border of the table's first cell, which all collapsed borders are drawn with
-    pub border_style: Option<ServoArc<Border>>,
-    /// In the collapsed borders model, the gutter the borders are laid out in between the
-    /// cells (and between the table edge and the outer cells), in place of `border-spacing`
-    pub collapsed_gutter: taffy::Size<f32>,
+    /// The borders of a `border-collapse: collapse` table
+    pub collapsed: Option<CollapsedBorders>,
+}
+
+impl TableContext {
+    /// The part of the collapsed borders around a cell that lies in the cell, or `None` in the
+    /// separated borders model
+    pub(crate) fn collapsed_cell_border(&self, cell_id: NodeId) -> Option<taffy::Rect<f32>> {
+        let borders = self.collapsed.as_ref()?;
+        Some(
+            borders
+                .cells
+                .get(&cell_id)
+                .copied()
+                .unwrap_or(taffy::Rect::ZERO),
+        )
+    }
+}
+
+/// The borders of a table in the collapsing border model (CSS 2.1 §17.6.2): one border on each
+/// edge between cells, centred on the edge. Rows and columns are those of [`TableLayoutInfo`], so
+/// columns go from right to left in an rtl table.
+#[derive(Debug, Default)]
+pub struct CollapsedBorders {
+    pub rtl: bool,
+    pub columns: usize,
+    pub rows: usize,
+    /// The border before each column and after the last one, for each row
+    vertical: Vec<CollapsedBorder>,
+    /// The border above each row and below the last one, for each column
+    horizontal: Vec<CollapsedBorder>,
+    /// The half of the outer borders that lies outside of the cells
+    pub(crate) table: taffy::Rect<f32>,
+    /// The half of the borders around each cell that lies inside of it
+    cells: HashMap<NodeId, taffy::Rect<f32>>,
+}
+
+/// The border on one edge between two cells. No border has the width 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollapsedBorder {
+    pub width: f32,
+    pub style: BorderStyle,
+    pub color: AbsoluteColor,
+}
+
+impl CollapsedBorder {
+    const NONE: Self = Self {
+        width: 0.0,
+        style: BorderStyle::None,
+        color: AbsoluteColor::TRANSPARENT_BLACK,
+    };
+
+    /// Resolves the conflict with a border of an element that comes later in the order cell, row,
+    /// row group, column, column group, table (CSS 2.1 §17.6.2.1), or further to the end or bottom.
+    fn or(self, other: Self) -> Self {
+        let rank = |border: &Self| match border.style {
+            BorderStyle::Double => 8,
+            BorderStyle::Solid => 7,
+            BorderStyle::Dashed => 6,
+            BorderStyle::Dotted => 5,
+            BorderStyle::Ridge => 4,
+            BorderStyle::Outset => 3,
+            BorderStyle::Groove => 2,
+            BorderStyle::Inset => 1,
+            BorderStyle::None | BorderStyle::Hidden => 0,
+        };
+        let wins = match (self.style, other.style) {
+            (BorderStyle::Hidden, _) => true,
+            (_, BorderStyle::Hidden) => false,
+            _ if self.width != other.width => self.width > other.width,
+            _ => rank(&self) >= rank(&other),
+        };
+        if wins { self } else { other }
+    }
+}
+
+impl CollapsedBorders {
+    /// The border before `column` in `row`, with `column` one past the last for the end edge
+    pub fn vertical(&self, column: usize, row: usize) -> CollapsedBorder {
+        self.vertical[row * (self.columns + 1) + column]
+    }
+
+    /// The border above `row` in `column`, with `row` one past the last for the bottom edge
+    pub fn horizontal(&self, column: usize, row: usize) -> CollapsedBorder {
+        self.horizontal[row * self.columns + column]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +146,7 @@ pub struct TableCell {
     /// Index of the column the cell originates in
     pub column: u16,
     pub colspan: u16,
+    pub rowspan: u16,
     /// The cell's border box, relative to the table's border box
     pub location: taffy::Point<f32>,
     pub size: taffy::Size<f32>,
@@ -112,7 +198,7 @@ impl ColumnCursor {
 /// The used width of one border side: border widths are not adjusted for
 /// border-style in computed styles, so a border with `none`/`hidden` style
 /// must be treated as zero-width.
-fn side_width(width: app_units::Au, style: BorderStyle) -> f32 {
+fn side_width(width: Au, style: BorderStyle) -> f32 {
     if style.none_or_hidden() {
         0.0
     } else {
@@ -158,89 +244,252 @@ pub(crate) fn column_span_of(node: &crate::Node) -> u16 {
 /// Record the table-level data for the table rooted at `table_root_node_id`
 pub(crate) fn build_table_context(doc: &BaseDocument, table_root_node_id: NodeId) -> TableContext {
     let root = &doc.nodes[table_root_node_id];
-    let border_collapse = root
-        .primary_styles()
-        .map(|s| s.get_inherited_table().border_collapse)
-        .unwrap_or(BorderCollapse::Separate);
-
     let mut columns = Vec::new();
     for child_id in root.children.iter().copied() {
         collect_columns(doc, child_id, &mut columns);
     }
 
-    let border_style = first_cell(doc, table_root_node_id).and_then(|cell_id| {
-        doc.nodes[cell_id]
-            .primary_styles()
-            .map(|s| s.clone_border())
-    });
-
-    let collapsed_gutter = match (&border_style, border_collapse) {
-        (Some(border), BorderCollapse::Collapse) => taffy::Size {
-            width: side_width(border.border_left_width.0, border.border_left_style).max(
-                side_width(border.border_right_width.0, border.border_right_style),
-            ),
-            height: side_width(border.border_top_width.0, border.border_top_style).max(side_width(
-                border.border_bottom_width.0,
-                border.border_bottom_style,
-            )),
-        },
-        _ => taffy::Size::ZERO,
-    };
-
-    // Cells without a visible border have nothing to collapse: the table keeps its own border
-    let border_style = border_style.filter(|_| collapsed_gutter != taffy::Size::ZERO);
-
+    let collapses = root
+        .primary_styles()
+        .is_some_and(|s| s.clone_border_collapse() == BorderCollapse::Collapse);
     TableContext {
         columns,
-        border_collapse,
-        border_style,
-        collapsed_gutter,
+        // The borders depend on the cells, which are only known once their boxes are constructed
+        collapsed: collapses.then(CollapsedBorders::default),
     }
 }
 
-/// The first cell element of the table in layout order, if any: header row groups are laid out
-/// before the other row groups and footer row groups after them, whatever their document order
-fn first_cell(doc: &BaseDocument, table_root_node_id: NodeId) -> Option<NodeId> {
-    let group_order = |display: Display| match display.inside() {
-        DisplayInside::TableHeaderGroup => 0,
-        DisplayInside::TableFooterGroup => 2,
-        _ => 1,
+/// The four borders of a box as candidates for the collapsed borders beside it
+fn border_candidates(doc: &BaseDocument, node_id: NodeId, rtl: bool) -> Sides<CollapsedBorder> {
+    let Some(style) = doc.nodes[node_id].primary_styles() else {
+        return Sides::splat(CollapsedBorder::NONE);
     };
-    (0..3).find_map(|pass| {
-        doc.nodes[table_root_node_id]
-            .children
-            .iter()
-            .copied()
-            .filter(|&child_id| {
-                doc.nodes[child_id]
-                    .display_style()
-                    .is_some_and(|display| group_order(display) == pass)
-            })
-            .find_map(|child_id| first_cell_in(doc, child_id))
-    })
+    let current_color = style.clone_color();
+    let border = style.get_border();
+    let side =
+        |width: Au, style: BorderStyle, color: &style::values::computed::Color| CollapsedBorder {
+            width: side_width(width, style),
+            style,
+            color: color.resolve_to_absolute(&current_color),
+        };
+    let left = side(
+        border.border_left_width.0,
+        border.border_left_style,
+        &border.border_left_color,
+    );
+    let right = side(
+        border.border_right_width.0,
+        border.border_right_style,
+        &border.border_right_color,
+    );
+    let (start, end) = if rtl { (right, left) } else { (left, right) };
+    Sides {
+        start,
+        end,
+        top: side(
+            border.border_top_width.0,
+            border.border_top_style,
+            &border.border_top_color,
+        ),
+        bottom: side(
+            border.border_bottom_width.0,
+            border.border_bottom_style,
+            &border.border_bottom_color,
+        ),
+    }
 }
 
-/// The first cell element in document order within `node_id` (a cell, row, row group or
-/// `display: contents` element), if any
-fn first_cell_in(doc: &BaseDocument, node_id: NodeId) -> Option<NodeId> {
-    let node = &doc.nodes[node_id];
-    if !node.is_element() {
-        return None;
+/// Something for each side of a box, with the horizontal ones in the direction of the table
+#[derive(Clone, Copy)]
+struct Sides<T> {
+    start: T,
+    end: T,
+    top: T,
+    bottom: T,
+}
+
+impl<T: Copy> Sides<T> {
+    fn splat(value: T) -> Self {
+        Self {
+            start: value,
+            end: value,
+            top: value,
+            bottom: value,
+        }
     }
-    let display = node.display_style()?;
-    match display.inside() {
-        DisplayInside::TableCell => Some(node_id),
-        DisplayInside::TableRow
-        | DisplayInside::TableRowGroup
-        | DisplayInside::TableHeaderGroup
-        | DisplayInside::TableFooterGroup
-        | DisplayInside::Contents => node
-            .children
-            .iter()
-            .copied()
-            .find_map(|child_id| first_cell_in(doc, child_id)),
-        _ => None,
+}
+
+/// Resolve the collapsed borders of the table rooted at `table_id`, once the boxes in it are
+/// constructed
+pub(crate) fn resolve_collapsed_borders(
+    doc: &BaseDocument,
+    table_id: NodeId,
+    table_columns: &[TableColumn],
+) -> CollapsedBorders {
+    let info = table_grid(doc, table_id, |_| taffy::Layout::new());
+    let rtl = doc.nodes[table_id]
+        .primary_styles()
+        .is_some_and(|s| s.clone_direction() == Direction::Rtl);
+    let rows = info.rows.len();
+    let columns = (info.cells.iter())
+        .map(|cell| usize::from(cell.column + cell.colspan))
+        .max()
+        .unwrap_or(0);
+
+    // The borders are looked for on the grid of slots, where a cell that spans takes up several
+    let mut slots: Vec<Option<usize>> = vec![None; rows * columns];
+    for (index, cell) in info.cells.iter().enumerate() {
+        for row in info.spanned_rows(cell) {
+            for column in cell.column..cell.column + cell.colspan {
+                slots[row * columns + usize::from(column)].get_or_insert(index);
+            }
+        }
     }
+    let slot = |column: usize, row: usize| slots[row * columns + column];
+
+    let candidates = |node_id: NodeId| border_candidates(doc, node_id, rtl);
+    let cell_borders: Vec<_> = (info.cells.iter()).map(|c| candidates(c.node_id)).collect();
+    let row_borders: Vec<_> = info.rows.iter().map(|r| candidates(r.node_id)).collect();
+    let group_borders: Vec<_> = (info.rows.iter())
+        .map(|row| row.group.map(candidates))
+        .collect();
+    let column_borders: Vec<_> = (table_columns.iter())
+        .map(|column| (candidates(column.node_id), column.group.map(candidates)))
+        .collect();
+    let table_border = candidates(table_id);
+
+    let none = CollapsedBorder::NONE;
+    let group_of_row = |row: usize| info.rows[row].group;
+    let group_of_column = |column: usize| table_columns.get(column).and_then(|c| c.group);
+
+    let mut vertical = Vec::with_capacity(rows * (columns + 1));
+    for row in 0..rows {
+        for column in 0..=columns {
+            let before = column.checked_sub(1).and_then(|c| slot(c, row));
+            let after = (column < columns).then(|| slot(column, row)).flatten();
+            if before.is_some() && before == after {
+                vertical.push(none);
+                continue;
+            }
+            let mut border = (before.map_or(none, |c| cell_borders[c].end))
+                .or(after.map_or(none, |c| cell_borders[c].start));
+            if column == 0 {
+                border = border.or(row_borders[row].start);
+                border = border.or(group_borders[row].map_or(none, |b| b.start));
+            } else if column == columns {
+                border = border.or(row_borders[row].end);
+                border = border.or(group_borders[row].map_or(none, |b| b.end));
+            }
+            let column_before = column.checked_sub(1).and_then(|c| column_borders.get(c));
+            let column_after = column_borders.get(column).filter(|_| column < columns);
+            border = border.or(column_before.map_or(none, |(b, _)| b.end));
+            border = border.or(column_after.map_or(none, |(b, _)| b.start));
+            let group_before = column.checked_sub(1).and_then(group_of_column);
+            if group_before != group_of_column(column) || column == 0 || column == columns {
+                let end = column_before.and_then(|(_, group)| *group);
+                let start = column_after.and_then(|(_, group)| *group);
+                border = border.or(end.map_or(none, |b| b.end));
+                border = border.or(start.map_or(none, |b| b.start));
+            }
+            if column == 0 {
+                border = border.or(table_border.start);
+            }
+            if column == columns {
+                border = border.or(table_border.end);
+            }
+            vertical.push(border);
+        }
+    }
+
+    let mut horizontal = Vec::with_capacity((rows + 1) * columns);
+    for row in 0..=rows {
+        let above_row = row.checked_sub(1);
+        let below_row = (row < rows).then_some(row);
+        for column in 0..columns {
+            let above = above_row.and_then(|r| slot(column, r));
+            let below = below_row.and_then(|r| slot(column, r));
+            if above.is_some() && above == below {
+                horizontal.push(none);
+                continue;
+            }
+            let mut border = (above.map_or(none, |c| cell_borders[c].bottom))
+                .or(below.map_or(none, |c| cell_borders[c].top));
+            border = border.or(above_row.map_or(none, |r| row_borders[r].bottom));
+            border = border.or(below_row.map_or(none, |r| row_borders[r].top));
+            if above_row.map(group_of_row) != below_row.map(group_of_row) {
+                let bottom = above_row.and_then(|r| group_borders[r]);
+                let top = below_row.and_then(|r| group_borders[r]);
+                border = border.or(bottom.map_or(none, |b| b.bottom));
+                border = border.or(top.map_or(none, |b| b.top));
+            }
+            if let Some((column, group)) = column_borders.get(column) {
+                for sides in [Some(*column), *group].into_iter().flatten() {
+                    if row == 0 {
+                        border = border.or(sides.top);
+                    }
+                    if row == rows {
+                        border = border.or(sides.bottom);
+                    }
+                }
+            }
+            if row == 0 {
+                border = border.or(table_border.top);
+            }
+            if row == rows {
+                border = border.or(table_border.bottom);
+            }
+            horizontal.push(border);
+        }
+    }
+
+    let mut borders = CollapsedBorders {
+        rtl,
+        columns,
+        rows,
+        vertical,
+        horizontal,
+        ..Default::default()
+    };
+    let physical = |sides: Sides<f32>| {
+        let (left, right) = if rtl {
+            (sides.end, sides.start)
+        } else {
+            (sides.start, sides.end)
+        };
+        taffy::Rect {
+            left,
+            right,
+            top: sides.top,
+            bottom: sides.bottom,
+        }
+    };
+    let half = |widths: &mut dyn Iterator<Item = f32>| widths.fold(0.0, f32::max) / 2.0;
+    borders.table = physical(Sides {
+        start: half(&mut (0..rows).map(|r| borders.vertical(0, r).width)),
+        end: half(&mut (0..rows).map(|r| borders.vertical(columns, r).width)),
+        top: half(&mut (0..columns).map(|c| borders.horizontal(c, 0).width)),
+        bottom: half(&mut (0..columns).map(|c| borders.horizontal(c, rows).width)),
+    });
+    let cells = info.cells.iter().map(|cell| {
+        let first = usize::from(cell.column);
+        let cell_columns = first..first + usize::from(cell.colspan);
+        let cell_rows = info.spanned_rows(cell);
+        let sides = Sides {
+            start: half(&mut (cell_rows.clone()).map(|r| borders.vertical(first, r).width)),
+            end: half(
+                &mut (cell_rows.clone()).map(|r| borders.vertical(cell_columns.end, r).width),
+            ),
+            top: half(
+                &mut (cell_columns.clone()).map(|c| borders.horizontal(c, cell_rows.start).width),
+            ),
+            bottom: half(
+                &mut (cell_columns.clone()).map(|c| borders.horizontal(c, cell_rows.end).width),
+            ),
+        };
+        (cell.node_id, physical(sides))
+    });
+    borders.cells = cells.collect();
+    borders
 }
 
 /// Collect `<col>` elements (and `display: table-column` elements), recursing into column
@@ -312,9 +561,25 @@ pub fn table_box_insets(doc: &BaseDocument, table_root_node_id: NodeId) -> taffy
     insets
 }
 
-/// Derive the geometry of the laid out table rooted at `table_root_node_id` from the final
-/// layouts of its row groups, rows and cells
-pub fn table_layout_info(doc: &BaseDocument, table_root_node_id: NodeId) -> TableLayoutInfo {
+impl TableLayoutInfo {
+    /// The rows a cell spans, which end with its row group
+    pub fn spanned_rows(&self, cell: &TableCell) -> Range<usize> {
+        let first = usize::from(cell.row);
+        let group = self.rows[first].group;
+        let in_group = self.rows[first..]
+            .iter()
+            .take_while(|row| row.group == group);
+        first..first + in_group.count().min(usize::from(cell.rowspan))
+    }
+}
+
+/// The rows and cells of the table rooted at `table_root_node_id`, and their geometry if it is laid
+/// out, from the layouts that `layout_of` gives of its row groups, rows and cells
+fn table_grid(
+    doc: &BaseDocument,
+    table_root_node_id: NodeId,
+    layout_of: impl Fn(NodeId) -> taffy::Layout,
+) -> TableLayoutInfo {
     let mut info = TableLayoutInfo::default();
     let mut cursor = ColumnCursor::default();
 
@@ -338,7 +603,7 @@ pub fn table_layout_info(doc: &BaseDocument, table_root_node_id: NodeId) -> Tabl
                     row_id: NodeId,
                     group: Option<NodeId>,
                     origin: taffy::Point<f32>| {
-        let row_layout = doc.nodes[row_id].final_layout();
+        let row_layout = layout_of(row_id);
         let row_origin = taffy::Point {
             x: origin.x + row_layout.location.x,
             y: origin.y + row_layout.location.y,
@@ -360,12 +625,13 @@ pub fn table_layout_info(doc: &BaseDocument, table_root_node_id: NodeId) -> Tabl
             let (colspan, rowspan) = cell_spans(doc, cell_id);
             let column = cursor.next_free();
             cursor.place(colspan, rowspan);
-            let layout = doc.nodes[cell_id].final_layout();
+            let layout = layout_of(cell_id);
             info.cells.push(TableCell {
                 node_id: cell_id,
                 row: row_index,
                 column,
                 colspan,
+                rowspan,
                 location: taffy::Point {
                     x: row_origin.x + layout.location.x,
                     y: row_origin.y + layout.location.y,
@@ -382,7 +648,7 @@ pub fn table_layout_info(doc: &BaseDocument, table_root_node_id: NodeId) -> Tabl
         match table_role(doc, child_id) {
             TableRole::RowGroup => {
                 cursor.start_group();
-                let group_layout = doc.nodes[child_id].final_layout();
+                let group_layout = layout_of(child_id);
                 for row_id in layout_children(child_id) {
                     if !is_in_flow(row_id) {
                         continue;
@@ -402,6 +668,56 @@ pub fn table_layout_info(doc: &BaseDocument, table_root_node_id: NodeId) -> Tabl
         }
     }
 
+    info
+}
+
+/// Derive the geometry of the laid out table rooted at `table_root_node_id`
+pub fn table_layout_info(doc: &BaseDocument, table_root_node_id: NodeId) -> TableLayoutInfo {
+    laid_out_grid(doc, table_root_node_id, |id| *doc.nodes[id].final_layout())
+}
+
+/// The edges between the columns and between the rows of a table with collapsed borders, which the
+/// borders are centred on. They aren't rounded to whole pixels, unlike in [`table_layout_info`].
+pub fn collapsed_border_lines(doc: &BaseDocument, table_id: NodeId) -> (Vec<f32>, Vec<f32>) {
+    #[cfg(feature = "writing-mode")]
+    let is_physical = !doc.nodes[table_id].writing_mode().is_vertical();
+    #[cfg(not(feature = "writing-mode"))]
+    let is_physical = true;
+    let info = laid_out_grid(doc, table_id, |id| {
+        let node = &doc.nodes[id];
+        if is_physical {
+            *node.unrounded_layout()
+        } else {
+            *node.final_layout()
+        }
+    });
+    // The first track's start, and the ends of all
+    let lines = |tracks: &[taffy::Line<f32>], reversed: bool| -> Vec<f32> {
+        let ends = |track: &taffy::Line<f32>| match reversed {
+            false => (track.start, track.end),
+            true => (track.end, track.start),
+        };
+        let first = tracks.first().map(|track| ends(track).0);
+        first
+            .into_iter()
+            .chain(tracks.iter().map(|track| ends(track).1))
+            .collect()
+    };
+    let rtl = (doc.nodes[table_id].table_context())
+        .and_then(|context| context.collapsed.as_ref())
+        .is_some_and(|borders| borders.rtl);
+    (
+        lines(&info.column_tracks, rtl),
+        lines(&info.row_tracks, false),
+    )
+}
+
+fn laid_out_grid(
+    doc: &BaseDocument,
+    table_id: NodeId,
+    layout_of: impl Fn(NodeId) -> taffy::Layout,
+) -> TableLayoutInfo {
+    let mut info = table_grid(doc, table_id, layout_of);
     // Column extents, from the cells spanning a single column. Columns only ever covered
     // by spanning cells share the span's width equally.
     let column_count = info

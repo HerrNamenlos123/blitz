@@ -57,6 +57,7 @@ use parley_engine::{FontInstance, FontMetrics, Shaper};
 
 use crate::resolve::{ResolveContext, ResolvedStyle};
 use crate::style::Brush;
+use crate::util::used_font_size;
 use crate::{
     AlignmentBaseline, BaselineShift, FontContext, FontData, InlineBox, SpanMetrics, VerticalAlign,
 };
@@ -123,7 +124,7 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
         let font_metrics = font
             .map(|font| {
                 let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
-                shaper.font_metrics(font.as_ref(), style.font_size, variations)
+                shaper.font_metrics(font.as_ref(), used_font_size(style.font_size), variations)
             })
             .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
 

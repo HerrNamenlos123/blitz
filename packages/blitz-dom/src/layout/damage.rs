@@ -427,6 +427,16 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             }
         }
 
+        // The sides of an inline element are part of the text around it
+        if new_box.display.outside() == DisplayOutside::Inline
+            && new_box.display.inside() == DisplayInside::Flow
+            && (old.get_padding() != new.get_padding()
+                || old.get_margin() != new.get_margin()
+                || old.get_border() != new.get_border())
+        {
+            return true;
+        }
+
         if old_box.display.is_list_item() {
             let old_list = old.get_list();
             let new_list = new.get_list();

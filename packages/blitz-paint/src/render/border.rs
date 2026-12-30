@@ -1,14 +1,10 @@
 use anyrender::{AntiAliasing, PaintScene};
-use blitz_dom::CopyStyleGetters;
-use blitz_dom::node::SpecialElementData;
-use blitz_dom::{local_name, ns};
+use blitz_dom::{CollapsedBorder, CopyStyleGetters, local_name, ns};
 use kurbo::{BezPath, Cap, Circle, Insets, Join, PathEl, Point, Rect, Shape as _, Stroke, Vec2};
 use peniko::{Color, Fill};
 use smallvec::SmallVec;
-use style::{
-    computed_values::border_collapse::T as BorderCollapse,
-    values::computed::{BorderStyle, Color as StyloColor, OutlineStyle},
-};
+use std::ops::Range;
+use style::values::computed::{BorderStyle, Color as StyloColor, OutlineStyle};
 
 use crate::{
     color::{ToColorColor as _, contrast_ratio},
@@ -47,6 +43,29 @@ fn lighten(color: Color) -> Color {
 /// rather than the text colour, which is what makes an `<hr>` a light grey line. The borders of
 /// tables and their cells do take the text colour.
 const BEVEL_BASE_COLOR: Color = Color::from_rgb8(238, 238, 238);
+
+/// The stretches of `0..len` with the same border, without those that have none
+fn border_runs(
+    len: usize,
+    border: impl Fn(usize) -> CollapsedBorder,
+    goes_through: impl Fn(usize, f32) -> bool,
+) -> impl Iterator<Item = Range<usize>> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start < len {
+            let first = border(start);
+            let end = (start + 1..len)
+                .find(|i| border(*i) != first || !goes_through(*i, first.width))
+                .unwrap_or(len);
+            let run = start..end;
+            start = end;
+            if first.width > 0.0 {
+                return Some(run);
+            }
+        }
+        None
+    })
+}
 
 /// Whether the border style is drawn as a bevel, with lighter and darker edges.
 fn is_beveled(style: BorderStyle) -> bool {
@@ -155,6 +174,9 @@ struct BorderSide {
 impl ElementCx<'_, '_> {
     /// Draw all borders for a node
     pub(crate) fn draw_border(&self, scene: &mut impl PaintScene) {
+        if self.node.has_collapsed_borders() {
+            return;
+        }
         let border = self.style.get_border();
         let current_color = self.style.clone_color();
         let is_table_part = self.element.name.ns == ns!(html)
@@ -551,95 +573,129 @@ impl ElementCx<'_, '_> {
         scene.pop_layer();
     }
 
+    /// Draw the borders of a table in the collapsing border model
     pub(crate) fn draw_table_borders(&self, scene: &mut impl PaintScene) {
-        let SpecialElementData::TableRoot(table) = &self.element.special_data else {
-            return;
-        };
-        // Borders are only handled at the table level when BorderCollapse::Collapse
-        if table.border_collapse != BorderCollapse::Collapse {
-            return;
-        }
-
-        let Some(border_style) = table.border_style.as_deref() else {
-            return;
-        };
-
-        let outer_border_style = self.style.get_border();
-
-        let info = blitz_dom::table_layout_info(self.context.dom, self.node.id);
-        // Column tracks are in column order, which runs right to left in an rtl table
-        let mut cols = info.column_tracks.clone();
-        cols.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let (cols, rows) = (&cols, &info.row_tracks);
-        let (Some(first_col), Some(last_col), Some(first_row), Some(last_row)) =
-            (cols.first(), cols.last(), rows.first(), rows.last())
+        let Some(borders) = (self.node.table_context()).and_then(|table| table.collapsed.as_ref())
         else {
             return;
         };
-
-        // TODO: support different colors for different borders
-        let current_color = self.style.clone_color();
-        let border_color = border_style
-            .border_top_color
-            .resolve_to_absolute(&current_color)
-            .as_srgb_color();
-
-        // No need to draw transparent borders (as they won't be visible anyway)
-        if border_color == Color::TRANSPARENT {
+        let (rows, columns) = (borders.rows, borders.columns);
+        let (xs, ys) = blitz_dom::collapsed_border_lines(self.context.dom, self.node.id);
+        if rows == 0 || columns == 0 || xs.len() != columns + 1 || ys.len() != rows + 1 {
             return;
         }
 
-        // Border widths are not adjusted for border-style in computed styles,
-        // so a border with `none`/`hidden` style must be treated as zero-width.
-        if border_style.border_top_style.none_or_hidden() {
-            return;
-        }
-
-        // The borders are laid out as the gutters between the tracks, and as the border
-        // of the table around them. Track positions are relative to the table's border box.
-        let border_width = table.collapsed_gutter.map(|gap| gap as f64);
-        let left = first_col.start as f64 - border_width.width;
-        let right = last_col.end as f64 + border_width.width;
-        let top = first_row.start as f64 - border_width.height;
-        let bottom = last_row.end as f64 + border_width.height;
-
-        let mut fill = |x0: f64, y0: f64, x1: f64, y1: f64| {
-            let shape = Rect::new(x0, y0, x1, y1).scale_from_origin(self.scale);
-            scene.fill(
-                Fill::NonZero,
-                self.transform,
-                border_color,
-                None,
-                &shape,
-                AntiAliasing::Enabled,
-            );
+        // Where borders meet, the widest one goes on to the outer edge of those that cross it, and
+        // the others end at its side. Of equal ones the horizontal one goes on.
+        let vertical = |column: usize, row: usize| borders.vertical(column, row);
+        let horizontal = |column: usize, row: usize| borders.horizontal(column, row);
+        let crossing_vertical = |column: usize, row: usize| -> f32 {
+            let above = row.checked_sub(1).map(|r| vertical(column, r).width);
+            let below = (row < rows).then(|| vertical(column, row).width);
+            above.unwrap_or(0.0).max(below.unwrap_or(0.0))
+        };
+        let crossing_horizontal = |column: usize, row: usize| -> f32 {
+            let before = column.checked_sub(1).map(|c| horizontal(c, row).width);
+            let after = (column < columns).then(|| horizontal(column, row).width);
+            before.unwrap_or(0.0).max(after.unwrap_or(0.0))
         };
 
-        // Horizontal borders: the outer edges, then the gutters between adjacent row tracks.
-        // The vertical borders are drawn between them so that no corner is painted twice.
-        if outer_border_style.border_top_style != BorderStyle::Hidden {
-            fill(left, top, right, top + border_width.height);
+        // Vertical borders, from top to bottom
+        for (column, &x) in xs.iter().enumerate() {
+            let goes_through = |row: usize, width: f32| width > crossing_horizontal(column, row);
+            let reach = |row: usize, width: f32| {
+                let crossing = crossing_horizontal(column, row);
+                if goes_through(row, width) {
+                    crossing
+                } else {
+                    -crossing
+                }
+            };
+            for run in border_runs(rows, |row| vertical(column, row), goes_through) {
+                let border = vertical(column, run.start);
+                let start = ys[run.start] - reach(run.start, border.width) / 2.0;
+                let end = ys[run.end] + reach(run.end, border.width) / 2.0;
+                let half = border.width / 2.0;
+                self.draw_collapsed_border(
+                    scene,
+                    &border,
+                    Edge::Left,
+                    [x - half, start, x + half, end],
+                );
+            }
         }
-        if outer_border_style.border_bottom_style != BorderStyle::Hidden {
-            fill(left, bottom - border_width.height, right, bottom);
+        // Horizontal borders, in the direction of the table
+        for (row, &y) in ys.iter().enumerate() {
+            let goes_through = |column: usize, width: f32| width >= crossing_vertical(column, row);
+            let reach = |column: usize, width: f32| {
+                let crossing = crossing_vertical(column, row);
+                if goes_through(column, width) {
+                    crossing
+                } else {
+                    -crossing
+                }
+            };
+            let forwards = if borders.rtl { -1.0 } else { 1.0 };
+            for run in border_runs(columns, |column| horizontal(column, row), goes_through) {
+                let border = horizontal(run.start, row);
+                let start = xs[run.start] - forwards * reach(run.start, border.width) / 2.0;
+                let end = xs[run.end] + forwards * reach(run.end, border.width) / 2.0;
+                let half = border.width / 2.0;
+                let (left, right) = (start.min(end), start.max(end));
+                self.draw_collapsed_border(
+                    scene,
+                    &border,
+                    Edge::Top,
+                    [left, y - half, right, y + half],
+                );
+            }
         }
-        for (prev, next) in rows.iter().zip(rows.iter().skip(1)) {
-            fill(left, prev.end as f64, right, next.start as f64);
-        }
+    }
 
-        // Vertical borders, one segment per row
-        for row in rows.iter() {
-            let (y0, y1) = (row.start as f64, row.end as f64);
-            if outer_border_style.border_left_style != BorderStyle::Hidden {
-                fill(left, y0, left + border_width.width, y1);
-            }
-            if outer_border_style.border_right_style != BorderStyle::Hidden {
-                fill(right - border_width.width, y0, right, y1);
-            }
-            for (prev, next) in cols.iter().zip(cols.iter().skip(1)) {
-                fill(prev.end as f64, y0, next.start as f64, y1);
-            }
+    /// Draw one collapsed border in the area `[left, top, right, bottom]`, as the `edge` of a box.
+    fn draw_collapsed_border(
+        &self,
+        scene: &mut impl PaintScene,
+        border: &CollapsedBorder,
+        edge: Edge,
+        area: [f32; 4],
+    ) {
+        let [x0, y0, x1, y1] = area.map(|v| (v as f64 * self.scale).round());
+        let mut rect = Rect::new(x0, y0, x1, y1);
+        // However narrow, a border is visible
+        match edge {
+            Edge::Left => rect.x1 = rect.x1.max(rect.x0 + 1.0),
+            _ => rect.y1 = rect.y1.max(rect.y0 + 1.0),
         }
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let style = match border.style {
+            _ if border.width <= 1.0 && is_beveled(border.style) => BorderStyle::Solid,
+            BorderStyle::Inset => BorderStyle::Ridge,
+            BorderStyle::Outset => BorderStyle::Groove,
+            style => style,
+        };
+        let color = border.color.as_srgb_color();
+        if style == BorderStyle::Solid {
+            if color.components[3] > 0.0 {
+                scene.fill(
+                    Fill::NonZero,
+                    self.transform,
+                    color,
+                    None,
+                    &rect,
+                    AntiAliasing::Enabled,
+                );
+            }
+            return;
+        }
+        let widths = match edge {
+            Edge::Left => Insets::new(rect.width(), 0.0, 0.0, 0.0),
+            _ => Insets::new(0.0, rect.height(), 0.0, 0.0),
+        };
+        let frame = CssBox::new(rect, widths, Insets::ZERO, Default::default());
+        self.draw_border_frame(scene, &frame, [BorderSide { style, color }; 4]);
     }
 
     /// Draw a node's outline as a uniform border around its border box, pushed out by

@@ -290,6 +290,8 @@ struct TableConstants {
     is_fixed: bool,
     /// Whether the table's `width` is a percentage or a `calc()` with a percentage in it
     width_has_percentage: bool,
+    /// See [`TableContainerStyle::ignores_percentages_in_content_width`]
+    ignores_percentages: bool,
     /// Whether the table's `direction` is `rtl`, which puts its first column on the right
     rtl: bool,
     /// Whether the table is a scroll container in either axis
@@ -461,6 +463,7 @@ fn compute_constants(
     let aspect_ratio = style.aspect_ratio();
     let border_spacing = style.border_spacing();
     let table_layout_mode = style.table_layout();
+    let ignores_percentages = style.ignores_percentages_in_content_width();
     let rtl = style.direction() == Direction::Rtl;
     #[cfg(feature = "content_size")]
     let is_scroll_container = {
@@ -512,6 +515,7 @@ fn compute_constants(
         v_spacing,
         is_fixed,
         width_has_percentage: width_tag & CompactLength::PERCENTAGE_BIT != 0,
+        ignores_percentages,
         rtl,
         #[cfg(feature = "content_size")]
         is_scroll_container,
@@ -1537,7 +1541,15 @@ fn measure_auto_layout_columns(
 
 /// The width a percentage column asks for, which never drops below the column's minimum
 fn percent_width(column: &Column, target: f32) -> f32 {
-    column.min.max(column.percent.unwrap_or(0.0) * target)
+    column.min.max(round_down(column.percent.unwrap_or(0.0) * target))
+}
+
+/// Browsers calculate in units of 1/64 pixel, and divide a width among columns rounding down. The
+/// last column takes up the rest.
+fn round_down(width: f32) -> f32 {
+    // A little more than the errors that `f32` arithmetic makes
+    const TOLERANCE: f32 = 1.0 / 64.0;
+    crate::util::sys::floor(width * 64.0 + TOLERANCE) / 64.0
 }
 
 /// Merge one cell's inline constraints into its column. A column pinned by a specified width only
@@ -1567,8 +1579,8 @@ const UNBOUNDED_TABLE_WIDTH: f32 = 1_000_000.0;
 /// (<https://www.w3.org/TR/css-tables-3/#computing-the-table-width>). Percentages have nothing to
 /// resolve against yet, so they act as constraints on the total instead: a column at `p` percent
 /// whose content needs `w` forces a total of at least `w / p`, and columns without a percentage
-/// have to fit in the `1 - Σp` the percentage columns leave behind.
-fn grid_min_max(columns: &[Column], is_fixed: bool) -> (f32, f32) {
+/// have to fit in the `1 - Σp` the percentage columns leave behind, unless `ignores_percentages`.
+fn grid_min_max(columns: &[Column], is_fixed: bool, ignores_percentages: bool) -> (f32, f32) {
     let mut min = 0.0;
     let mut max = 0.0;
     let mut percent_estimate: f32 = 0.0;
@@ -1593,7 +1605,7 @@ fn grid_min_max(columns: &[Column], is_fixed: bool) -> (f32, f32) {
     }
 
     percent_sum = percent_sum.min(1.0);
-    if percent_sum > 0.0 {
+    if percent_sum > 0.0 && !ignores_percentages {
         let from_percentages = if non_percent_max == 0.0 {
             0.0
         } else if percent_sum >= 1.0 {
@@ -1619,7 +1631,7 @@ fn determine_table_width(
     capmin: f32,
 ) -> f32 {
     let TableConstants { pb_size, min_size, max_size, is_fixed, .. } = *constants;
-    let (grid_min_sum, grid_max_sum) = grid_min_max(columns, is_fixed);
+    let (grid_min_sum, grid_max_sum) = grid_min_max(columns, is_fixed, constants.ignores_percentages);
     let grid_min = grid_min_sum + total_h_spacing;
     // A fixed table whose percentage width has nothing to resolve against is as wide as it can be
     let grid_max = if is_fixed && styled_width.is_none() && constants.width_has_percentage {
@@ -1721,11 +1733,11 @@ fn distribute_width(columns: &[Column], target: f32, grow_constrained: bool) -> 
                 *size = column.min;
                 if column.percent.is_some() {
                     let wanted = percent_width(column, target) - column.min;
-                    let delta = if growth[PERCENTAGE] > 0.0 {
+                    let delta = round_down(if growth[PERCENTAGE] > 0.0 {
                         distributable * wanted / growth[PERCENTAGE]
                     } else {
                         distributable / percent_count as f32
-                    };
+                    });
                     *size += delta;
                     shortfall -= delta;
                     last_grown = Some(index);
@@ -1740,11 +1752,11 @@ fn distribute_width(columns: &[Column], target: f32, grow_constrained: bool) -> 
                 if column.percent.is_some() {
                     *size = percent_width(column, target);
                 } else if column.is_constrained {
-                    let delta = if growth[SPECIFIED] > 0.0 {
+                    let delta = round_down(if growth[SPECIFIED] > 0.0 {
                         distributable * (column.max - column.min) / growth[SPECIFIED]
                     } else {
                         distributable / fixed_count as f32
-                    };
+                    });
                     *size = column.min + delta;
                     shortfall -= delta;
                     last_grown = Some(index);
@@ -1767,11 +1779,11 @@ fn distribute_width(columns: &[Column], target: f32, grow_constrained: bool) -> 
                 } else if column.is_constrained || is_exact_match {
                     *size = column.max;
                 } else {
-                    let delta = if growth[MAX] > 0.0 {
+                    let delta = round_down(if growth[MAX] > 0.0 {
                         distributable * (column.max - column.min) / growth[MAX]
                     } else {
                         distributable / auto_count as f32
-                    };
+                    });
                     *size = column.min + delta;
                     shortfall -= delta;
                     last_grown = Some(index);
@@ -1797,11 +1809,11 @@ fn distribute_width(columns: &[Column], target: f32, grow_constrained: bool) -> 
                     _ => column.max,
                 };
                 if grows {
-                    let delta = if weight_sum > 0.0 {
+                    let delta = round_down(if weight_sum > 0.0 {
                         distributable * weight / weight_sum
                     } else {
                         distributable / count as f32
-                    };
+                    });
                     *size += delta;
                     shortfall -= delta;
                     last_grown = Some(index);

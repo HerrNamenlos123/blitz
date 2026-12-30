@@ -1467,7 +1467,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         let line_indent = self.resolve_indent();
 
         let max_advance = self.state.line_max_advance - line_indent;
-        let fit_max_advance = max_advance.min(self.step_back_max_advance);
+        let widest_advance = max_advance + self.layout.data.fit_tolerance;
+        let fit_max_advance = widest_advance.min(self.step_back_max_advance);
 
         // The text index of the next floated box.
         let floated_box_yield_index = self
@@ -1696,7 +1697,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     else if let Some(prev) = self.state.prev_boundary.take() {
                         let position = prev.position;
                         self.state.reset_to(prev);
-                        if self.overflows_once_reshaped(max_advance, position) {
+                        if self.overflows_once_reshaped(widest_advance, position) {
                             return self.break_line_again(position);
                         }
                         return self.start_new_line(BreakReason::Regular, max_advance, line_indent);
@@ -1708,7 +1709,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     else if let Some(prev_emergency) = self.state.emergency_boundary.take() {
                         let position = prev_emergency.position;
                         self.state.reset_to(prev_emergency);
-                        if self.overflows_once_reshaped(max_advance, position) {
+                        if self.overflows_once_reshaped(widest_advance, position) {
                             return self.break_line_again(position);
                         }
                         return self.start_new_line(

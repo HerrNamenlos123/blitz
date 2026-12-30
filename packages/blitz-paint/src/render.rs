@@ -595,8 +595,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let is_internal_table_box_other_than_cell = display.outside()
             == DisplayOutside::InternalTable
             && display.inside() != DisplayInside::TableCell;
-        let paints_own_box =
-            !node.is_inline_with_only_block_children() && !is_internal_table_box_other_than_cell;
+        let paints_own_box = !node.is_split_inline() && !is_internal_table_box_other_than_cell;
 
         cx.draw_outline(scene);
         if paints_own_box {

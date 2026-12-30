@@ -75,18 +75,22 @@ input[type="image" i] {
     background: none;
 }
 
-input[type="checkbox"] {
-    width: 14px;
-    height: 14px;
+input[type="checkbox" i],
+input[type="radio" i] {
+    box-sizing: border-box;
+    width: 13px;
+    height: 13px;
+    padding: 0;
+    border: none;
+    background: none;
+}
+
+input[type="checkbox" i] {
     margin: 3px 3px 3px 4px;
 }
 
-input[type="radio"] {
-    width: 14px;
-    height: 14px;
-    border-radius: 14px;
-    border: none;
-    margin: 3px 3px 3px 4px;
+input[type="radio" i] {
+    margin: 3px 3px 0 5px;
 }
 
 input,

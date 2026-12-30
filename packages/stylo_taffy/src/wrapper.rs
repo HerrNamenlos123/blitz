@@ -34,12 +34,16 @@ bitflags! {
         const IS_BUTTON = 1 << 3;
         /// Whether the node is a button-type input whose label always uses block layout
         const IS_BUTTON_INPUT = 1 << 4;
-        /// Whether the node's borders are laid out by its table as collapsed-border gutters
-        /// (`border-collapse: collapse`), so contribute nothing to the node's own box
-        const COLLAPSED_BORDERS = 1 << 5;
-        /// The box is a table laid out with the collapsing border model, which has no padding
-        /// (CSS 2.1 §17.6.2)
-        const COLLAPSED_BORDER_TABLE = 1 << 6;
+        /// The box is a table laid out with the collapsing border model, which has no padding and
+        /// no `border-spacing` (CSS 2.1 §17.6.2)
+        const COLLAPSED_BORDER_TABLE = 1 << 5;
+        /// The box is that of an inline element with blocks inside. It only holds them and the
+        /// anonymous blocks with the pieces of the element, which have its margin, border and
+        /// padding. Its sizes don't apply, as to any inline element.
+        const SPLIT_INLINE = 1 << 6;
+        /// The box is a table inside a cell without a width, where the percentage widths of the
+        /// columns don't count for the width of the table's content.
+        const IGNORES_COLUMN_PERCENTAGES = 1 << 7;
     }
 }
 
@@ -70,10 +74,9 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     /// The number of rows a table cell spans (HTML `rowspan`)
     #[cfg(feature = "table")]
     pub rowspan: u16,
-    /// The gutter between the cells of a `border-collapse: collapse` table, in place of its
-    /// `border-spacing`
+    /// The border widths of a table or cell in the collapsing border model, in place of the style's
     #[cfg(feature = "table")]
-    pub collapsed_border_spacing: Option<taffy::Size<f32>>,
+    pub collapsed_border: Option<taffy::Rect<f32>>,
     /// A minimum height the quirks-mode rules give this box, in pixels, in the terms of the
     /// box's own `box-sizing`. It replaces the style's own `min-height`, which is a floor as
     /// well, so the larger of the two is what the rules ask for.
@@ -119,7 +122,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             #[cfg(feature = "table")]
             rowspan: 1,
             #[cfg(feature = "table")]
-            collapsed_border_spacing: None,
+            collapsed_border: None,
             quirks_min_height: None,
             quirks_height: None,
             quirky_margins: taffy::Line::FALSE,
@@ -145,7 +148,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             #[cfg(feature = "table")]
             rowspan: 1,
             #[cfg(feature = "table")]
-            collapsed_border_spacing: None,
+            collapsed_border: None,
             quirks_min_height: None,
             quirks_height: None,
             quirky_margins: taffy::Line::FALSE,
@@ -297,6 +300,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Size {
+                width: taffy::Dimension::auto(),
+                height: taffy::Dimension::auto(),
+            };
+        }
         let position_styles = self.style.get_position();
         let mut size = self.size(taffy::Size {
             width: convert::dimension(&position_styles.width),
@@ -310,6 +319,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Size {
+                width: taffy::LengthPercentageAuto::auto(),
+                height: taffy::LengthPercentageAuto::auto(),
+            };
+        }
         let position_styles = self.style.get_position();
         let mut size = self.size(taffy::Size {
             width: convert::min_size(&position_styles.min_width),
@@ -325,6 +340,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Size {
+                width: taffy::LengthPercentageAuto::auto(),
+                height: taffy::LengthPercentageAuto::auto(),
+            };
+        }
         let position_styles = self.style.get_position();
         self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
@@ -334,12 +355,18 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn aspect_ratio(&self) -> Option<f32> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return None;
+        }
         let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio);
         self.layout_wm().logical_aspect_ratio(ratio)
     }
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
+            return taffy::Rect::ZERO.map(taffy::LengthPercentageAuto::length);
+        }
         let margin_styles = self.style.get_margin();
         self.rect(taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
@@ -351,7 +378,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
-        if self.flags.contains(StyleFlags::COLLAPSED_BORDER_TABLE) {
+        const NO_PADDING: StyleFlags =
+            StyleFlags::COLLAPSED_BORDER_TABLE.union(StyleFlags::SPLIT_INLINE);
+        if self.flags.intersects(NO_PADDING) {
             return taffy::Rect::ZERO.map(taffy::LengthPercentage::length);
         }
         let padding_styles = self.style.get_padding();
@@ -379,8 +408,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
-        if self.flags.contains(StyleFlags::COLLAPSED_BORDERS) {
+        if self.flags.contains(StyleFlags::SPLIT_INLINE) {
             return taffy::Rect::ZERO.map(taffy::LengthPercentage::length);
+        }
+        #[cfg(feature = "table")]
+        if let Some(border) = self.collapsed_border {
+            return self.rect(border.map(taffy::LengthPercentage::length));
         }
         let border_styles = self.style.get_border();
         self.rect(taffy::Rect {
@@ -409,15 +442,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 impl<T: Deref<Target = ComputedValues>> taffy::TableContainerStyle for TaffyStyloStyle<T> {
     #[inline]
     fn border_spacing(&self) -> taffy::Size<taffy::LengthPercentage> {
-        let spacing = match self.collapsed_border_spacing {
-            Some(spacing) => spacing,
-            None => {
-                let spacing = &self.style.get_inherited_table().border_spacing.0;
-                taffy::Size {
-                    width: spacing.width.px(),
-                    height: spacing.height.px(),
-                }
-            }
+        if self.flags.contains(StyleFlags::COLLAPSED_BORDER_TABLE) {
+            return taffy::Size::ZERO.map(taffy::LengthPercentage::length);
+        }
+        let spacing = &self.style.get_inherited_table().border_spacing.0;
+        let spacing = taffy::Size {
+            width: spacing.width.px(),
+            height: spacing.height.px(),
         };
         self.size(spacing).map(taffy::LengthPercentage::length)
     }
@@ -425,6 +456,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::TableContainerStyle for TaffyStyl
     #[inline]
     fn table_layout(&self) -> taffy::TableLayout {
         convert::table_layout(self.style.clone_table_layout())
+    }
+
+    #[inline]
+    fn ignores_percentages_in_content_width(&self) -> bool {
+        self.flags.contains(StyleFlags::IGNORES_COLUMN_PERCENTAGES)
     }
 }
 
