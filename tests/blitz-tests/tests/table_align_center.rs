@@ -20,7 +20,7 @@ fn table_x(align: &str) -> f32 {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     let t = doc.query_selector("#t").unwrap().unwrap();
     doc.get_node(t).unwrap().final_layout().location.x
 }

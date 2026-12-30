@@ -12,7 +12,7 @@ fn document(html: &str) -> HtmlDocument {
             ..Default::default()
         },
     );
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     doc
 }
 
@@ -75,11 +75,11 @@ fn cell_follows_a_table_that_changes_its_border_model() {
         assert_ne!(collapsed, 44.0, "collapsed, with `{cell_rule}`");
 
         doc.mutate().clear_attribute(table, class.clone());
-        doc.resolve(0.0);
+        doc.resolve_at_time_origin();
         assert_eq!(height_of(&doc, "#c"), 44.0, "separate, with `{cell_rule}`");
 
         doc.mutate().set_attribute(table, class, "collapsed");
-        doc.resolve(0.0);
+        doc.resolve_at_time_origin();
         assert_eq!(
             height_of(&doc, "#c"),
             collapsed,
