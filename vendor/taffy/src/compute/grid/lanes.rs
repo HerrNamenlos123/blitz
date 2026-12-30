@@ -2032,7 +2032,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
     let mut output = LayoutOutput::from_sizes_and_baselines(
         container_border_box,
         scrollable_overflow_rect,
-        Baselines::from_first(container_baseline),
+        Baselines::from_only(container_baseline),
     );
     output.oof_candidates = oof_candidates;
     output.oof_positioning_area = oof_positioning_area;

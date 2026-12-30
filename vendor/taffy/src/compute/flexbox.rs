@@ -586,7 +586,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
                 crate::tree::ScrollableOverflow::ZERO
             }
         },
-        Baselines::from_first(first_vertical_baseline),
+        Baselines::from_only(first_vertical_baseline),
     );
     output.oof_candidates = candidates;
     output.oof_positioning_area =

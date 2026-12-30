@@ -583,11 +583,6 @@ impl LayoutPassState<'_> {
                     DisplayInside::Flow | DisplayInside::FlowRoot
                 );
                 let baseline_source = box_style.slow_clone_baseline_source();
-                let uses_last_baseline = match baseline_source {
-                    BaselineSource::Auto => is_flow,
-                    BaselineSource::First => false,
-                    BaselineSource::Last => true,
-                };
                 let is_scroll_container = !matches!(overflow.y, Overflow::Visible | Overflow::Clip);
                 let is_block_axis_scroll_container = is_flow
                     && is_scroll_container
@@ -603,10 +598,15 @@ impl LayoutPassState<'_> {
                 let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
                 ibox.width = (margin.left + margin.right + output.size.width) * scale;
                 ibox.baseline = if exports_baseline {
-                    let baseline = if uses_last_baseline {
-                        output.baselines.last.or(output.baselines.first)
-                    } else {
-                        output.baselines.first.or(output.baselines.last)
+                    let baselines = output.baselines;
+                    let baseline = match baseline_source {
+                        // Without a last baseline (one holding only a table) an inline-block sits
+                        // on its bottom margin edge, even if it has a first one
+                        BaselineSource::Auto if is_flow => baselines.last,
+                        BaselineSource::Auto | BaselineSource::First => {
+                            baselines.first.or(baselines.last)
+                        }
+                        BaselineSource::Last => baselines.last.or(baselines.first),
                     };
                     baseline.map(|baseline| {
                         let baseline = if is_scroll_container {

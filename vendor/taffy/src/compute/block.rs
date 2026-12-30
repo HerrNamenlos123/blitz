@@ -342,6 +342,9 @@ struct BlockItem {
     /// being stretch-sized <https://www.w3.org/TR/CSS22/visudet.html#block-replaced-width>
     is_compressible_replaced: bool,
 
+    /// Whether the child is a replaced element
+    is_replaced: bool,
+
     /// For compressible replaced items, the cap on their min-content contribution from a
     /// percentage `width` or `max-width` resolved against zero
     /// <https://drafts.csswg.org/css-sizing-3/#replaced-percentage-min-contribution>
@@ -697,6 +700,7 @@ fn compute_inner(
         first_child_top_margin_set,
         last_child_bottom_margin_set,
         mut first_baseline,
+        mut last_baseline,
     ) = perform_final_layout_on_in_flow_children(
         tree,
         run_mode,
@@ -762,6 +766,7 @@ fn compute_inner(
         let free_space = container_inner_height - inflow_content_height;
         let group_offset = compute_block_align_content_offset(align_content, free_space);
         first_baseline = first_baseline.map(|baseline| baseline + group_offset);
+        last_baseline = last_baseline.map(|baseline| baseline + group_offset);
         for item in items.iter_mut() {
             if let Some(layout) = item.final_layout.as_mut() {
                 layout.location.y += group_offset;
@@ -824,7 +829,7 @@ fn compute_inner(
         size: final_outer_size,
         #[cfg(feature = "content_size")]
         scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
-        baselines: Baselines::from_first(first_baseline),
+        baselines: Baselines { first: first_baseline, last: last_baseline },
         top_margin: if own_margins_collapse_with_children.start {
             first_child_top_margin_set
         } else {
@@ -1011,6 +1016,7 @@ fn generate_item_list(
                 order: order as u32,
                 is_table,
                 is_compressible_replaced,
+                is_replaced: child_style.is_replaced(),
                 min_content_width_cap,
                 quirky_margins: child_style.quirky_margins(),
                 is_in_same_bfc,
@@ -1144,6 +1150,8 @@ fn determine_content_based_container_width(
                 Some(SizingKeywordResolution::Exact(width)) => AvailableSpace::Definite(width),
                 None => available_space.width.maybe_sub(item_x_margin_sum),
             };
+        // A table with a width of its own still grows to its content, so it has to be measured
+        let known_dimensions = if item.is_table { Size::NONE } else { known_dimensions };
         let width = known_dimensions.width.unwrap_or_else(|| {
             tree.measure_child_size(
                 item.node_id,
@@ -1277,7 +1285,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     #[cfg(feature = "content_size")] is_scroll_container: bool,
     content_offset_y: f32,
     block_ctx: &mut BlockContext<'_>,
-) -> (Rect<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>) {
+) -> (Rect<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>, Option<f32>) {
     // Resolve container_inner_width for sizing child nodes using initial content_box_inset
     let container_inner_width = (container_outer_width - resolved_content_box_inset.horizontal_axis_sum()).max(0.0);
     #[cfg(feature = "content_size")]
@@ -1326,6 +1334,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     let mut active_collapsible_margin_set = CollapsibleMarginSet::ZERO;
     let mut is_collapsing_with_first_margin_set = true;
     let mut first_baseline: Option<f32> = None;
+    let mut last_baseline: Option<f32> = None;
     // Whether the active margin set contains the margins of a self-collapsing element with
     // clearance. Such margins collapse with the margins of following siblings but the resulting
     // margin does not collapse with the bottom margin of the parent block.
@@ -1923,6 +1932,22 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 first_baseline = child_baseline.map(|baseline| location.y - inset_offset.y + baseline);
             }
 
+            // Its last baseline, which an inline-block sits on, is that of its last in-flow child that has
+            // one. As in Chrome, tables have none, and scroll containers and replaced elements sit on their
+            // bottom margin edge.
+            let child_baseline = if item.overflow.y.is_scroll_container()
+                || (item.is_replaced && item_layout.baselines.last.is_none())
+            {
+                Some(item_layout.size.height + resolved_margin.bottom)
+            } else if item.is_table {
+                None
+            } else {
+                item_layout.baselines.last
+            };
+            if let Some(baseline) = child_baseline {
+                last_baseline = Some(location.y - inset_offset.y + baseline);
+            }
+
             // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
             #[cfg(feature = "float_layout")]
             let resolved_margin = {
@@ -2049,5 +2074,12 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
 
     committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
     let content_height = f32_max(0.0, committed_y_offset);
-    (inflow_overflow_rect, content_height, first_child_top_margin_set, last_child_bottom_margin_set, first_baseline)
+    (
+        inflow_overflow_rect,
+        content_height,
+        first_child_top_margin_set,
+        last_child_bottom_margin_set,
+        first_baseline,
+        last_baseline,
+    )
 }

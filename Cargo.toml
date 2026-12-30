@@ -113,7 +113,7 @@ taffy = { path = "./vendor/taffy", default-features = false, features = [
 ] }
 # The font value types shared by the text backends, from Parley's release
 parlance = { version = "0.1.2", default-features = false, features = ["std"] }
-parley = { version = "0.14", default-features = false, features = ["std"] }
+parley = { path = "./vendor/parley", default-features = false, features = ["std"] }
 skrifa = { version = "0.50", default-features = false, features = [
     "std",
 ] } # Should match parley and vello versions
@@ -311,6 +311,9 @@ vello_cpu = "0.5"
 vello_gpu = "0.5"
 wgpu = { workspace = true }
 wgpu_context = { workspace = true }
+
+[patch.crates-io]
+glifo = { path = "./vendor/glifo" }
 
 # [patch.crates-io]
 # anyrender = { path = "../anyrender/crates/anyrender" }

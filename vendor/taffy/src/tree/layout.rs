@@ -345,6 +345,12 @@ impl Baselines {
     pub const fn from_first(first: Option<f32>) -> Self {
         Self { first, last: None }
     }
+
+    /// Create a `Baselines` whose first and last baseline are the same. As in Chrome, flex and grid
+    /// containers only have the one, so a block container ending in them uses it as its last.
+    pub const fn from_only(baseline: Option<f32>) -> Self {
+        Self { first: baseline, last: baseline }
+    }
 }
 
 /// The physical alignment of an out-of-flow box's margin box within its static-position

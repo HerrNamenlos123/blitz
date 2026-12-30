@@ -9,13 +9,12 @@ use std::{
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{
-    FloatedBox, FontContext, InlineBox, LayoutContext, LineBreakContext, LineHeight,
-    WhiteSpaceCollapse,
+    FloatedBox, FontContext, InlineBox, LayoutContext, LineBreakContext, WhiteSpaceCollapse,
 };
 use style::{
     computed_values::position::T as PositionProperty,
     values::{
-        computed::{Display, Float},
+        computed::{Display, Float, LengthPercentage},
         specified::box_::{DisplayInside, DisplayOutside},
     },
 };
@@ -24,6 +23,7 @@ use stylo_taffy::CopyStyleGetters;
 use crate::{
     NodeData, QuirksMode,
     layout::list::BULLET_FONT_FAMILY,
+    layout::quirks::border_width,
     layout::replaced::is_inline_box_element,
     node::{
         InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition, Marker,
@@ -127,67 +127,25 @@ fn build_pair_chromium_flags(text: &str, unrestricted_ranges: &[Range<usize>]) -
     flags
 }
 
-/// Whether every line of the inline root holds an inline-level box, such as an image, and no
-/// text, so that the line height calculation quirk applies to all of them
-/// (<https://quirks.spec.whatwg.org/#the-line-height-calculation-quirk>): in quirks and
-/// limited-quirks mode such a line is only as tall as its boxes. Mail relies on it for sliced
-/// images, whose doctype is typically XHTML 1.0 Transitional.
-///
-/// The quirk is per line, but lines are only known after shaping. A root that mixes text and
-/// boxes on different lines is therefore laid out without it.
-fn lines_hold_only_boxes(nodes: &crate::NodeTree, root: &crate::Node) -> bool {
-    #[derive(Default)]
-    struct Found {
-        /// A box on the line since the last `<br>`
-        on_line: bool,
-        /// A box on any line
-        anywhere: bool,
+/// Whether the element's own line height counts on each line it has content on, also without text
+/// directly inside it, despite the line height calculation quirk
+/// (<https://quirks.spec.whatwg.org/#the-line-height-calculation-quirk>). As in Chrome, that is
+/// so for list items and for inline boxes with a horizontal border or padding.
+fn keeps_line_height(node: &crate::Node, is_root: bool) -> bool {
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    if is_root {
+        return style.clone_display().is_list_item();
     }
-
-    /// Returns `false` once text, or a line without a box, is found.
-    fn visit(nodes: &crate::NodeTree, node: &crate::Node, found: &mut Found) -> bool {
-        if node.before().is_some() || node.after().is_some() {
-            return false;
-        }
-        node.children.iter().all(|&child_id| {
-            let child = &nodes[child_id];
-            let element = match &child.data {
-                NodeData::Element(element) | NodeData::AnonymousBlock(element) => element,
-                NodeData::Text(_) => return child.is_collapsible_whitespace_node(),
-                NodeData::Comment { .. } | NodeData::Document(_) => return true,
-            };
-            let display = child.display_style().unwrap_or(Display::inline());
-            match (display.outside(), display.inside()) {
-                (DisplayOutside::None, DisplayInside::None) => true,
-                (DisplayOutside::None, DisplayInside::Contents) => visit(nodes, child, found),
-                (DisplayOutside::Inline, DisplayInside::Flow)
-                    if !is_inline_box_element(&element.name.local) =>
-                {
-                    if element.name.local == local_name!("br") {
-                        std::mem::take(&mut found.on_line)
-                    } else {
-                        visit(nodes, child, found)
-                    }
-                }
-                _ => {
-                    let out_of_flow = child.primary_styles().is_some_and(|style| {
-                        style.clone_position().is_absolutely_positioned()
-                            || (cfg!(feature = "floats") && style.clone_float().is_floating())
-                    });
-                    found.on_line |= !out_of_flow;
-                    found.anywhere |= !out_of_flow;
-                    true
-                }
-            }
-        })
-    }
-
-    let has_inside_marker = root
-        .element_data()
-        .and_then(|element| element.list_item_data.as_deref())
-        .is_some_and(|item| matches!(item.position, ListItemLayoutPosition::Inside));
-    let mut found = Found::default();
-    !has_inside_marker && visit(nodes, root, &mut found) && found.anywhere
+    // A percentage is not zero, whatever it resolves to
+    let is_zero = |length: &LengthPercentage| length.to_length().is_some_and(|l| l.px() == 0.0);
+    let border = style.get_border();
+    let padding = style.get_padding();
+    border_width(&border.border_left_width, border.border_left_style) != 0.0
+        || border_width(&border.border_right_width, border.border_right_style) != 0.0
+        || !is_zero(&padding.padding_left.0)
+        || !is_zero(&padding.padding_right.0)
 }
 
 pub(crate) fn build_inline_layout_into(
@@ -208,19 +166,13 @@ pub(crate) fn build_inline_layout_into(
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
 
-    let ignore_line_height =
-        quirks_mode != QuirksMode::NoQuirks && lines_hold_only_boxes(nodes, root_node);
-
-    let mut parley_style = root_node_style
+    let parley_style = root_node_style
         .as_ref()
         .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
         .unwrap_or_else(|| parley::TextStyle {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
         });
-    if ignore_line_height {
-        parley_style.line_height = LineHeight::Absolute(0.0);
-    }
     let root_unrestricted = uses_unrestricted_line_break(&parley_style);
 
     // State only materialized when an inline formatting context mixes normal
@@ -293,7 +245,6 @@ pub(crate) fn build_inline_layout_into(
         &mut builder,
         boxes,
         &mut line_break_tracker,
-        ignore_line_height,
         nodes,
         root_node,
         false,
@@ -325,13 +276,20 @@ pub(crate) fn build_inline_layout_into(
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
     text_layout.offset_map = offset_map;
+
+    if quirks_mode != QuirksMode::NoQuirks {
+        text_layout.layout.set_line_height_quirk(|brush| {
+            nodes.get(brush.id).is_some_and(|node| {
+                keeps_line_height(node, brush.id == inline_context_root_node_id)
+            })
+        });
+    }
     return;
 
     fn build_inline_children(
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
         line_break_tracker: &mut LineBreakModeTracker,
-        ignore_line_height: bool,
         nodes: &crate::NodeTree,
         node: &crate::Node,
         use_layout_children: bool,
@@ -342,7 +300,6 @@ pub(crate) fn build_inline_layout_into(
                 builder,
                 boxes,
                 line_break_tracker,
-                ignore_line_height,
                 nodes,
                 before_id,
                 parent_unrestricted,
@@ -360,7 +317,6 @@ pub(crate) fn build_inline_layout_into(
                 builder,
                 boxes,
                 line_break_tracker,
-                ignore_line_height,
                 nodes,
                 child_id,
                 parent_unrestricted,
@@ -371,7 +327,6 @@ pub(crate) fn build_inline_layout_into(
                 builder,
                 boxes,
                 line_break_tracker,
-                ignore_line_height,
                 nodes,
                 after_id,
                 parent_unrestricted,
@@ -383,7 +338,6 @@ pub(crate) fn build_inline_layout_into(
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
         line_break_tracker: &mut LineBreakModeTracker,
-        ignore_line_height: bool,
         nodes: &crate::NodeTree,
         node_id: NodeId,
         parent_unrestricted: bool,
@@ -432,7 +386,6 @@ pub(crate) fn build_inline_layout_into(
                             builder,
                             boxes,
                             line_break_tracker,
-                            ignore_line_height,
                             nodes,
                             node,
                             true,
@@ -450,22 +403,18 @@ pub(crate) fn build_inline_layout_into(
                             || !node.children.is_empty()
                             || node.after().is_some()
                         {
-                            let mut style = style
+                            let style = style
                                 .map(|s| stylo_to_parley::style(node.id, s))
                                 .unwrap_or_else(|| parley::TextStyle {
                                     white_space_collapse: WhiteSpaceCollapse::Collapse,
                                     ..Default::default()
                                 });
-                            if ignore_line_height {
-                                style.line_height = LineHeight::Absolute(0.0);
-                            }
                             let span_unrestricted = uses_unrestricted_line_break(&style);
                             builder.push_span(style, text_transform);
                             build_inline_children(
                                 builder,
                                 boxes,
                                 line_break_tracker,
-                                ignore_line_height,
                                 nodes,
                                 node,
                                 true,
@@ -540,10 +489,19 @@ mod tests {
     }
 
     fn make_inline_doc(container_style: &str, text_content: &str) -> (BaseDocument, NodeId) {
-        let mut doc = BaseDocument::new(DocumentConfig {
+        let config = DocumentConfig {
             viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
             ..Default::default()
-        });
+        };
+        make_inline_doc_with(config, container_style, text_content)
+    }
+
+    fn make_inline_doc_with(
+        config: DocumentConfig,
+        container_style: &str,
+        text_content: &str,
+    ) -> (BaseDocument, NodeId) {
+        let mut doc = BaseDocument::new(config);
         let root_id = doc.root_node().id;
 
         let mut mutator = doc.mutate();
@@ -742,6 +700,53 @@ mod tests {
                 lines.len() >= 3,
                 "expected {span_rule} span to wrap across multiple lines in 80px, got {lines:?}"
             );
+        }
+    }
+
+    #[test]
+    fn emoji_use_the_emoji_font_before_the_fonts_of_the_text() {
+        use parley::fontique::{
+            Blob, Collection, CollectionOptions, FontInfoOverride, GenericFamily, SourceCache,
+        };
+        use std::sync::Arc;
+
+        // Two fonts with a glyph for U+25AA, one for emoji
+        let mut font_ctx = parley::FontContext {
+            source_cache: SourceCache::new_shared(),
+            collection: Collection::new(CollectionOptions {
+                shared: false,
+                system_fonts: false,
+            }),
+        };
+        let [text_font, emoji_font] = [
+            (GenericFamily::SansSerif, "Text"),
+            (GenericFamily::Emoji, "Emoji"),
+        ]
+        .map(|(generic, name)| {
+            let blob = Blob::new(Arc::new(crate::BULLET_FONT) as _);
+            let id = blob.id();
+            let info = FontInfoOverride {
+                family_name: Some(name),
+                ..Default::default()
+            };
+            let families = font_ctx.collection.register_fonts(blob, Some(info));
+            font_ctx
+                .collection
+                .set_generic_families(generic, families.iter().map(|(id, _)| *id));
+            id
+        });
+
+        for (text, expected) in [("\u{25aa}\u{fe0f}", emoji_font), ("\u{25aa}", text_font)] {
+            let config = DocumentConfig {
+                viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+                font_ctx: Some(font_ctx.clone()),
+                ..Default::default()
+            };
+            let (doc, container) = make_inline_doc_with(config, "font-family:sans-serif", text);
+            let layout = &inline_layout(&doc, container).layout;
+            let line = layout.lines().next().unwrap();
+            let fonts: Vec<u64> = line.runs().map(|run| run.font().data.id()).collect();
+            assert_eq!(fonts, [expected], "{text:?}");
         }
     }
 }

@@ -435,7 +435,7 @@ fn edges(style: &ComputedValues, containing_width: f32, containing_height: f32) 
 }
 
 /// The used width of a border side, in pixels. A border with no style has no width.
-fn border_width(width: &BorderSideWidth, style: BorderStyle) -> f32 {
+pub(crate) fn border_width(width: &BorderSideWidth, style: BorderStyle) -> f32 {
     if style.none_or_hidden() {
         return 0.0;
     }
