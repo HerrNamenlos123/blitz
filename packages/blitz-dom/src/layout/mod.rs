@@ -283,11 +283,14 @@ impl LayoutPassState<'_> {
         {
             let mut style = node.layout_style_in(self.layout_wm);
             style.align_axis_is_inline = self.current_align_axis_is_inline;
+            style.quirky_margins = self.quirky_margins(node);
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            node.layout_style()
+            let mut style = node.layout_style();
+            style.quirky_margins = self.quirky_margins(node);
+            style
         }
     }
 
@@ -815,7 +818,9 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         Self: 'a;
 
     fn get_block_container_style(&self, node_id: NodeId) -> Self::BlockContainerStyle<'_> {
-        self.get_core_container_style(node_id)
+        let mut style = self.get_core_container_style(node_id);
+        style.ignores_quirky_margins = self.ignores_quirky_margins(dom_node_id(node_id));
+        style
     }
 
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {

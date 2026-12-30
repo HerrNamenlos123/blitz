@@ -1316,6 +1316,11 @@ impl<T: BlockContainerStyle> BlockContainerStyle for &'_ T {
     fn justify_items(&self) -> AlignItems {
         (*self).justify_items()
     }
+
+    #[inline(always)]
+    fn ignores_quirky_margins(&self) -> bool {
+        (*self).ignores_quirky_margins()
+    }
 }
 
 #[cfg(feature = "block_layout")]
@@ -1362,6 +1367,11 @@ impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
     #[inline(always)]
     fn is_table(&self) -> bool {
         (*self).is_table()
+    }
+
+    #[inline(always)]
+    fn quirky_margins(&self) -> Line<bool> {
+        (*self).quirky_margins()
     }
 
     #[inline(always)]

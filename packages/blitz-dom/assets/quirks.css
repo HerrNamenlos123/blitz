@@ -13,3 +13,8 @@ table {
     white-space: initial;
     text-align: initial;
 }
+
+/* https://html.spec.whatwg.org/multipage/rendering.html#form-controls */
+form {
+    margin-block-end: 1em;
+}

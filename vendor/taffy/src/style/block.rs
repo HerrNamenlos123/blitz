@@ -1,4 +1,5 @@
 //! Style types for Block layout
+use crate::geometry::Line;
 use crate::style::{AlignContent, AlignItems, AlignSelf};
 use crate::{CoreStyle, Style};
 
@@ -23,6 +24,15 @@ pub trait BlockContainerStyle: CoreStyle {
     fn justify_items(&self) -> AlignItems {
         Style::<Self::CustomIdent>::DEFAULT.justify_items
     }
+
+    /// Whether quirky margins (see [`BlockItemStyle::quirky_margins`]) are ignored where they meet the
+    /// start of this container, or its end if they do not collapse through it. True for the body and the
+    /// table cells of a quirks-mode document
+    /// (<https://html.spec.whatwg.org/multipage/rendering.html#margin-collapsing-quirks>).
+    #[inline(always)]
+    fn ignores_quirky_margins(&self) -> bool {
+        false
+    }
 }
 
 /// The set of styles required for a Block layout item (child of a Block container)
@@ -31,6 +41,13 @@ pub trait BlockItemStyle: CoreStyle {
     #[inline(always)]
     fn is_table(&self) -> bool {
         false
+    }
+
+    /// Whether the item's block-start and block-end margins are quirky: the default margins of an element,
+    /// which some containers ignore (see [`BlockContainerStyle::ignores_quirky_margins`]).
+    #[inline(always)]
+    fn quirky_margins(&self) -> Line<bool> {
+        Line::FALSE
     }
 
     /// How an out-of-flow (absolutely positioned) child is aligned in the block axis of its

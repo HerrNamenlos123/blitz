@@ -146,15 +146,28 @@ pub struct CollapsibleMarginSet {
     positive: f32,
     /// The smallest negative margin (with largest absolute value)
     negative: f32,
+    /// The largest positive quirky margin (see [`BlockItemStyle::quirky_margins`](crate::BlockItemStyle::quirky_margins)).
+    /// Kept apart from `positive` because some containers ignore it.
+    quirky: f32,
 }
 
 impl CollapsibleMarginSet {
     /// A default margin set with no collapsible margins
-    pub const ZERO: Self = Self { positive: 0.0, negative: 0.0 };
+    pub const ZERO: Self = Self { positive: 0.0, negative: 0.0, quirky: 0.0 };
 
     /// Create a set from a single margin
     pub fn from_margin(margin: f32) -> Self {
-        if margin >= 0.0 { Self { positive: margin, negative: 0.0 } } else { Self { positive: 0.0, negative: margin } }
+        Self::ZERO.collapse_with_margin(margin)
+    }
+
+    /// Create a set from a single quirky margin
+    pub fn from_quirky_margin(margin: f32) -> Self {
+        if margin >= 0.0 { Self { quirky: margin, ..Self::ZERO } } else { Self::from_margin(margin) }
+    }
+
+    /// The set without its quirky margins
+    pub fn without_quirky(self) -> Self {
+        Self { quirky: 0.0, ..self }
     }
 
     /// Collapse a single margin with this set
@@ -171,13 +184,14 @@ impl CollapsibleMarginSet {
     pub fn collapse_with_set(mut self, other: CollapsibleMarginSet) -> Self {
         self.positive = f32_max(self.positive, other.positive);
         self.negative = f32_min(self.negative, other.negative);
+        self.quirky = f32_max(self.quirky, other.quirky);
         self
     }
 
     /// Resolve the resultant margin from this set once all collapsible margins
     /// have been collapsed into it
     pub fn resolve(&self) -> f32 {
-        self.positive + self.negative
+        f32_max(self.positive, self.quirky) + self.negative
     }
 }
 

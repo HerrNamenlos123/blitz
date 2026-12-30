@@ -15,12 +15,21 @@
 //! containing block's height is `auto`, it resolves against the next ancestor whose height is
 //! known, in the end the body (§3.5). See [`LayoutPassState::quirks_percent_height`].
 //!
+//! The default margins of paragraphs, headings and lists are ignored at the start of the body and
+//! of a table cell, and those of a paragraph at the end of a cell as well. The standard says so for
+//! the direct children (<https://html.spec.whatwg.org/multipage/rendering.html#margin-collapsing-quirks>);
+//! Chromium, which this follows, ignores them wherever they collapse up to that edge, also through
+//! the `div`s in between. So the layout decides it: see [`LayoutPassState::quirky_margins`].
+//!
 //! The rules are written in terms of the block axis, which for a horizontal writing mode is
 //! the vertical one. A document with a vertical writing mode is laid out with the rules for
 //! its horizontal axis, which the rules do not ask for.
 
-use style::properties::ComputedValues;
+use markup5ever::local_name;
 use style::properties::generated::longhands::box_sizing::computed_value::T as BoxSizing;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::rule_tree::CascadeOrigin;
+use style::shared_lock::SharedRwLockReadGuard;
 use style::values::computed::length_percentage::Unpacked;
 use style::values::computed::{BorderSideWidth, LengthPercentage};
 use style::values::generics::NonNegative;
@@ -91,7 +100,7 @@ fn body_of<'doc>(doc: &'doc BaseDocument, root: &Node) -> Option<&'doc Node> {
         let node = doc.get_node(*id)?;
         node.data
             .downcast_element()
-            .is_some_and(|element| element.name.local == markup5ever::local_name!("body"))
+            .is_some_and(|element| element.name.local == local_name!("body"))
             .then_some(node)
     })
 }
@@ -236,6 +245,83 @@ impl LayoutPassState<'_> {
             }
         }
     }
+}
+
+impl LayoutPassState<'_> {
+    /// Whether the node's block-start and block-end margins are the default ones that the body
+    /// and table cells of a quirks-mode document ignore. A margin the page sets is not.
+    pub(crate) fn quirky_margins(&self, node: &Node) -> taffy::Line<bool> {
+        if self.quirks_mode() != QuirksMode::Quirks {
+            return taffy::Line::FALSE;
+        }
+        let Some(element) = node.data.downcast_element() else {
+            return taffy::Line::FALSE;
+        };
+        let (start, end) = match element.name.local {
+            local_name!("p")
+            | local_name!("pre")
+            | local_name!("xmp")
+            | local_name!("listing")
+            | local_name!("plaintext") => (true, true),
+            local_name!("blockquote")
+            | local_name!("dir")
+            | local_name!("dl")
+            | local_name!("h1")
+            | local_name!("h2")
+            | local_name!("h3")
+            | local_name!("h4")
+            | local_name!("h5")
+            | local_name!("h6")
+            | local_name!("menu")
+            | local_name!("ol")
+            | local_name!("ul") => (true, false),
+            _ => return taffy::Line::FALSE,
+        };
+        let Some(style) = node.primary_styles() else {
+            return taffy::Line::FALSE;
+        };
+        let guard = self.guard().read();
+        let is_default = |longhands| !is_set_by_page(&style, longhands, &guard);
+        taffy::Line {
+            start: start && is_default([LonghandId::MarginBlockStart, LonghandId::MarginTop]),
+            end: end && is_default([LonghandId::MarginBlockEnd, LonghandId::MarginBottom]),
+        }
+    }
+
+    /// Whether the box is the body or a table cell of a quirks-mode document.
+    pub(crate) fn ignores_quirky_margins(&self, node_id: NodeId) -> bool {
+        self.quirks_mode() == QuirksMode::Quirks
+            && self.nodes[node_id]
+                .data
+                .downcast_element()
+                .is_some_and(|element| {
+                    matches!(
+                        element.name.local,
+                        local_name!("body") | local_name!("td") | local_name!("th")
+                    )
+                })
+    }
+}
+
+/// Whether anything but the user agent stylesheet declares one of the longhands.
+fn is_set_by_page(
+    style: &ComputedValues,
+    longhands: [LonghandId; 2],
+    guard: &SharedRwLockReadGuard,
+) -> bool {
+    let Some(rules) = &style.rules else {
+        return false;
+    };
+    rules
+        .self_and_ancestors()
+        .filter(|rule| rule.cascade_level().origin() != CascadeOrigin::UA)
+        .filter_map(|rule| rule.style_source())
+        .any(|source| {
+            let declarations = source.read(guard);
+            longhands
+                .iter()
+                .any(|id| declarations.contains(PropertyDeclarationId::Longhand(*id)))
+        })
 }
 
 /// Whether the box is a part of a table other than the table itself.

@@ -81,6 +81,11 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     /// The height, in pixels, that the quirks-mode rules resolve this box's percentage height
     /// to, in the terms of the box's own `box-sizing`.
     pub quirks_height: Option<f32>,
+    /// Whether the block-start and block-end margins are the default ones of a quirks-mode
+    /// element, which the body and table cells ignore.
+    pub quirky_margins: taffy::Line<bool>,
+    /// Whether this box is the body or a table cell of a quirks-mode document.
+    pub ignores_quirky_margins: bool,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -117,6 +122,8 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             collapsed_border_spacing: None,
             quirks_min_height: None,
             quirks_height: None,
+            quirky_margins: taffy::Line::FALSE,
+            ignores_quirky_margins: false,
         }
     }
 
@@ -141,6 +148,8 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             collapsed_border_spacing: None,
             quirks_min_height: None,
             quirks_height: None,
+            quirky_margins: taffy::Line::FALSE,
+            ignores_quirky_margins: false,
         }
     }
 
@@ -490,6 +499,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
             .unwrap_or(taffy::AlignItems::NORMAL)
     }
+
+    #[inline]
+    fn ignores_quirky_margins(&self) -> bool {
+        self.ignores_quirky_margins
+    }
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -605,6 +619,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn is_table(&self) -> bool {
         convert::is_table(self.effective_display())
+    }
+
+    #[inline]
+    fn quirky_margins(&self) -> taffy::Line<bool> {
+        self.quirky_margins
     }
 
     #[inline]

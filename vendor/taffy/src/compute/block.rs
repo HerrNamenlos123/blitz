@@ -347,6 +347,9 @@ struct BlockItem {
     /// <https://drafts.csswg.org/css-sizing-3/#replaced-percentage-min-contribution>
     min_content_width_cap: Option<f32>,
 
+    /// Whether the item's block-start and block-end margins are quirky
+    quirky_margins: Line<bool>,
+
     /// Whether the child is a non-independent block or inline node
     is_in_same_bfc: bool,
 
@@ -643,6 +646,7 @@ fn compute_inner(
     let text_align = style.text_align();
     let align_content = style.align_content();
     let justify_items = style.justify_items();
+    let ignores_quirky_margins = style.ignores_quirky_margins();
     drop(style);
 
     // 1. Generate items
@@ -709,6 +713,7 @@ fn compute_inner(
         direction,
         own_margins_collapse_with_children,
         children_margins_adjoin_own_edges,
+        ignores_quirky_margins,
         #[cfg(feature = "content_size")]
         is_scroll_container,
         content_offset_y,
@@ -1007,6 +1012,7 @@ fn generate_item_list(
                 is_table,
                 is_compressible_replaced,
                 min_content_width_cap,
+                quirky_margins: child_style.quirky_margins(),
                 is_in_same_bfc,
                 #[cfg(feature = "float_layout")]
                 float,
@@ -1107,6 +1113,12 @@ fn resolve_relative_offset(
     Point { x: x.unwrap_or(0.0), y: inset.top.or(inset.bottom.map(|x| -x)).unwrap_or(0.0) }
 }
 
+/// The margin set of one of an item's own margins
+#[inline(always)]
+fn own_margin_set(margin: f32, is_quirky: bool) -> CollapsibleMarginSet {
+    if is_quirky { CollapsibleMarginSet::from_quirky_margin(margin) } else { CollapsibleMarginSet::from_margin(margin) }
+}
+
 /// Compute the content-based width in the case that the width of the container is not known
 #[inline]
 fn determine_content_based_container_width(
@@ -1126,14 +1138,14 @@ fn determine_content_based_container_width(
             .margin
             .resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis))
             .horizontal_axis_sum();
+        let item_available_width =
+            match resolve_sizing_keyword(item.size_style.width, None, None, |val, basis| tree.calc(val, basis)) {
+                Some(SizingKeywordResolution::Measure(available_width)) => available_width,
+                Some(SizingKeywordResolution::Exact(width)) => AvailableSpace::Definite(width),
+                None => available_space.width.maybe_sub(item_x_margin_sum),
+            };
         let width = known_dimensions.width.unwrap_or_else(|| {
-            let item_available_width =
-                match resolve_sizing_keyword(item.size_style.width, None, None, |val, basis| tree.calc(val, basis)) {
-                    Some(SizingKeywordResolution::Measure(available_width)) => available_width,
-                    Some(SizingKeywordResolution::Exact(width)) => AvailableSpace::Definite(width),
-                    None => available_space.width.maybe_sub(item_x_margin_sum),
-                };
-            let width = tree.measure_child_size(
+            tree.measure_child_size(
                 item.node_id,
                 known_dimensions,
                 Size::NONE,
@@ -1142,17 +1154,18 @@ fn determine_content_based_container_width(
                 crate::AbsoluteAxis::Horizontal,
                 // Must match the value passed when laying the item out (see `Cache`)
                 if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
-            );
-            // The cap is the item's min-content contribution, so its fit-content contribution is
-            // min(max-content, max(cap, available))
-            match (item.min_content_width_cap, item_available_width) {
-                (Some(cap), AvailableSpace::MinContent) => width.min(cap).maybe_max(item.min_size.width),
-                (Some(cap), AvailableSpace::Definite(available)) => {
-                    width.min(cap.max(available)).maybe_max(item.min_size.width)
-                }
-                _ => width,
-            }
+            )
         });
+        // The cap is the item's min-content contribution, so its fit-content contribution is
+        // min(max-content, max(cap, available)). It holds for an item with a width of its own too:
+        // a replaced box with `width: 800px; max-width: 100%` can still be compressed to nothing.
+        let width = match (item.min_content_width_cap, item_available_width) {
+            (Some(cap), AvailableSpace::MinContent) => width.min(cap).maybe_max(item.min_size.width),
+            (Some(cap), AvailableSpace::Definite(available)) => {
+                width.min(cap.max(available)).maybe_max(item.min_size.width)
+            }
+            _ => width,
+        };
 
         let width = f32_max(width, item.padding_border_sum.width) + item_x_margin_sum;
 
@@ -1260,6 +1273,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     direction: Direction,
     own_margins_collapse_with_children: Line<bool>,
     children_margins_adjoin_own_edges: Line<bool>,
+    ignores_quirky_margins: bool,
     #[cfg(feature = "content_size")] is_scroll_container: bool,
     content_offset_y: f32,
     block_ctx: &mut BlockContext<'_>,
@@ -1334,6 +1348,12 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 .margin
                 .map(|margin| margin.resolve_to_option(container_inner_width, |val, basis| tree.calc(val, basis)));
             let item_non_auto_margin = item_margin.map(|m| m.unwrap_or(0.0));
+            // Quirky margins count for nothing as long as they meet the start of a container that ignores them
+            let ignores_quirky_margins_here = ignores_quirky_margins && is_collapsing_with_first_margin_set;
+            let usable_margins =
+                |set: CollapsibleMarginSet| if ignores_quirky_margins_here { set.without_quirky() } else { set };
+            let item_own_top_margin_set =
+                usable_margins(own_margin_set(item_non_auto_margin.top, item.quirky_margins.start));
             let item_non_auto_x_margin_sum = item_non_auto_margin.horizontal_axis_sum();
 
             let scrollbar_size = Size {
@@ -1519,7 +1539,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     // Set y_margin_offset (different bfc child)
                     if !is_collapsing_with_first_margin_set || !own_margins_collapse_with_children.start {
                         y_margin_offset =
-                            active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
+                            active_collapsible_margin_set.collapse_with_set(item_own_top_margin_set).resolve();
                     };
                     let min_y = committed_y_offset + y_margin_offset;
 
@@ -1675,7 +1695,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 // Compute child layout. The child's position is estimated from its top margin collapsed with
                 // the preceding margins (the child's own collapsed-through margins are not yet known).
                 let estimated_y = committed_y_offset
-                    + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
+                    + active_collapsible_margin_set.collapse_with_set(item_own_top_margin_set).resolve();
                 let mut child_block_ctx = block_ctx.sub_context(estimated_y.max(clear_pos), insets);
                 let output = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
 
@@ -1696,8 +1716,10 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             item.oof_candidates = item_layout.oof_candidates.take();
             let final_size = item_layout.size;
 
-            let top_margin_set = item_layout.top_margin.collapse_with_margin(item_margin.top.unwrap_or(0.0));
-            let bottom_margin_set = item_layout.bottom_margin.collapse_with_margin(item_margin.bottom.unwrap_or(0.0));
+            let top_margin_set = usable_margins(item_layout.top_margin).collapse_with_set(item_own_top_margin_set);
+            let bottom_margin_set = item_layout
+                .bottom_margin
+                .collapse_with_set(own_margin_set(item_non_auto_margin.bottom, item.quirky_margins.end));
 
             // Expand auto margins to fill available space
             // Note: Vertical auto-margins for relatively positioned block items simply resolve to 0.
@@ -1765,6 +1787,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
 
             item.computed_size = item_layout.size;
             item.can_be_collapsed_through = item_layout.margins_can_collapse_through && !has_clearance;
+            // The bottom margin of an item that is collapsed through meets the same edge as its top margin
+            let bottom_margin_set =
+                if item.can_be_collapsed_through { usable_margins(bottom_margin_set) } else { bottom_margin_set };
             item.static_position = if item.is_in_same_bfc {
                 let uncleared_y = committed_y_offset + active_collapsible_margin_set.resolve();
                 Point {
@@ -2006,14 +2031,20 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     // margin of the parent block: they extend the parent's content height instead of escaping it
     let last_child_bottom_margin_set =
         if active_margin_set_has_clearance { CollapsibleMarginSet::ZERO } else { active_collapsible_margin_set };
+    // Margins that stay inside the container meet its end, where it may ignore the quirky ones
+    let margins_at_end = if ignores_quirky_margins {
+        active_collapsible_margin_set.without_quirky()
+    } else {
+        active_collapsible_margin_set
+    };
     let bottom_y_margin_offset = if active_margin_set_has_clearance {
-        active_collapsible_margin_set.resolve()
+        margins_at_end.resolve()
     } else if own_margins_collapse_with_children.end
         || (is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start)
     {
         0.0
     } else {
-        last_child_bottom_margin_set.resolve()
+        margins_at_end.resolve()
     };
 
     committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
